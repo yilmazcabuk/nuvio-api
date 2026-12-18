@@ -1,0 +1,48 @@
+# Self-hosted Nuvio API — 2-container stack (replaces 8+ Supabase containers)
+name: nuvio-api
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nuvio}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nuvio_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-nuvio}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nuvio} -d ${POSTGRES_DB:-nuvio}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    environment:
+      BIND_ADDR: 0.0.0.0:8080
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+      DATABASE_URL: postgres://${POSTGRES_USER:-nuvio}:${POSTGRES_PASSWORD:-nuvio_dev_password}@postgres:5432/${POSTGRES_DB:-nuvio}
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-20}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      ACCESS_TOKEN_TTL_SECS: ${ACCESS_TOKEN_TTL_SECS:-900}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
+      DISABLE_SIGNUP: ${DISABLE_SIGNUP:-false}
+      STORAGE_DIR: /var/lib/nuvio/storage
+      RUST_LOG: ${RUST_LOG:-info,nuvio_api=info}
+    volumes:
+      - storage-data:/var/lib/nuvio/storage
+
+volumes:
+  pg-data:
+  storage-data:
