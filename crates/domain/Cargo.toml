@@ -1,0 +1,11 @@
+[package]
+name = "nuvio-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Pure domain layer: no HTTP, DB, OpenAPI, or serialization frameworks.
+[dependencies]
+chrono.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
