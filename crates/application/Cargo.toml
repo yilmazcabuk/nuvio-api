@@ -1,0 +1,15 @@
+[package]
+name = "nuvio-application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Application layer: depends ONLY on nuvio-domain + trait/time/id primitives.
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+nuvio-domain = { path = "../domain" }
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
