@@ -358,3 +358,116 @@ pub trait TrackerAndSettingsRepository: Send + Sync {
 pub trait MaintenanceRepository: Send + Sync {
     async fn run_cleanup_cycle(&self) -> Result<nuvio_domain::tracker::MaintenanceReport, DomainError>;
 }
+
+/// Outbound persistence port for Watch Party rooms, members, and chat messages.
+#[async_trait]
+pub trait PartyRepository: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    async fn create_party(
+        &self,
+        code: &str,
+        host_user_id: Uuid,
+        identity: &nuvio_domain::party::PartyIdentity,
+        media_json: &str,
+        playback_json: Option<&str>,
+        max_members: i32,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn join_party(
+        &self,
+        code: &str,
+        user_id: Uuid,
+        identity: &nuvio_domain::party::PartyIdentity,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn link_profile(
+        &self,
+        user_id: Uuid,
+        device_id: &str,
+        profile_index: i32,
+        member_id: Option<Uuid>,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn preview_party(
+        &self,
+        code: &str,
+    ) -> Result<nuvio_domain::party::PartyPreview, DomainError>;
+
+    async fn heartbeat(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn update_party(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        media_json: Option<&str>,
+        playback_json: Option<&str>,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn leave_party(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn end_party(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn set_host_only(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        host_only: bool,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn remove_member(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        target_member_id: Uuid,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
+    async fn send_message(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        body: &str,
+        client_id: Option<&str>,
+        sent_at_ms: i64,
+    ) -> Result<nuvio_domain::party::PartyChatSendResult, DomainError>;
+
+    async fn list_messages(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        after_id: Option<i64>,
+        limit: i64,
+    ) -> Result<nuvio_domain::party::PartyChatHistory, DomainError>;
+}
+
+/// Outbound port for publishing real-time Watch Party events to connected WebSocket clients.
+pub trait PartyRealtimePublisher: Send + Sync {
+    fn publish(&self, party_id: Uuid, event: nuvio_domain::party::PartyRealtimeEvent);
+}
+
+/// Outbound real-time port for Watch Party voice chat rooms (audio relay + WebRTC signaling).
+pub trait VoiceHub: Send + Sync {
+    fn join(&self, party_id: Uuid, participant: nuvio_domain::voice::VoiceParticipant);
+    fn leave(&self, party_id: Uuid, member_id: Uuid);
+    fn update_state(
+        &self,
+        party_id: Uuid,
+        member_id: Uuid,
+        muted: bool,
+        deafened: bool,
+        speaking: bool,
+    ) -> Option<nuvio_domain::voice::VoiceParticipant>;
+    fn list_participants(&self, party_id: Uuid) -> Vec<nuvio_domain::voice::VoiceParticipant>;
+    fn publish(&self, party_id: Uuid, packet: nuvio_domain::voice::VoicePacket);
+}
