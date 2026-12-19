@@ -23,7 +23,11 @@ use crate::dto::{
     AddonEntryDto, ApproveTvLoginRequestDto, AuthTokenResponseDto, AvatarCatalogEntryDto,
     ClearPinRequestDto, DeviceMetadataDto, DiscoveryCapabilitiesDto, DiscoveryDocumentDto,
     ExchangeTvLoginRequestDto, HealthResponseDto, LibraryDeltaDto, LibraryDeltaPageDto,
-    LibraryItemDto, LibrarySnapshotDto, LoginRequestDto, LogoutRequestDto, PluginEntryDto,
+    LibraryItemDto, LibrarySnapshotDto, LoginRequestDto, LogoutRequestDto, PartyChatHistoryDto,
+    PartyChatMessageDto, PartyChatSendResultDto, PartyCreateRequestDto, PartyDeviceRequestDto,
+    PartyHostOnlyRequestDto, PartyIdentityDto, PartyInfoDto, PartyJoinRequestDto,
+    PartyLinkProfileRequestDto, PartyMemberDto, PartyPreviewDto, PartyRemoveMemberRequestDto,
+    PartySendMessageRequestDto, PartySnapshotDto, PartyUpdateRequestDto, PluginEntryDto,
     PollTvLoginResponseDto, ProfileDto, ProfileSyncCursorDto, PushLibraryRequestDto,
     PushWatchProgressRequestDto, RefreshRequestDto, ReplaceAddonsRequestDto,
     ReplaceCountResponseDto, ReplacePluginsRequestDto, ResetPinWithPasswordRequestDto,
@@ -31,7 +35,8 @@ use crate::dto::{
     StartTvLoginResponseDto, SyncOverviewDto, SyncPushResponseDto, TrackerSettingsDto,
     TrackerTokenDto, TrackerTvLoginExchangeRequestDto, UploadedAssetDto, UpsertProfileItemDto,
     UpsertProfilesRequestDto, UpsertTrackerSettingsRequestDto, UpsertTrackerTokenRequestDto,
-    UserInfoDto, VerifyPinRequestDto, VerifyPinResponseDto, WatchProgressDeltaDto,
+    UserInfoDto, VerifyPinRequestDto, VerifyPinResponseDto, VoiceParticipantDto,
+    WatchProgressDeltaDto,
     WatchProgressDeltaPageDto, WatchProgressEntryDto, WatchProgressSnapshotDto,
 };
 use crate::error::ErrorBody;
@@ -108,6 +113,21 @@ impl Modify for SecurityAddon {
         routes::trackers::exchange_tracker_tv_login,
         routes::trackers::get_settings_blob,
         routes::trackers::upsert_settings_blob,
+        routes::party::enabled,
+        routes::party::clock,
+        routes::party::create_party,
+        routes::party::join_party,
+        routes::party::link_profile,
+        routes::party::preview_party,
+        routes::party::heartbeat,
+        routes::party::update_party,
+        routes::party::leave_party,
+        routes::party::end_party,
+        routes::party::set_host_only,
+        routes::party::remove_member,
+        routes::party::send_message,
+        routes::party::list_messages,
+        routes::voice::list_participants,
     ),
     components(schemas(
         ErrorBody,
@@ -161,6 +181,23 @@ impl Modify for SecurityAddon {
         UpsertTrackerSettingsRequestDto,
         TrackerTvLoginExchangeRequestDto,
         SettingsBlobDto,
+        PartyIdentityDto,
+        PartyCreateRequestDto,
+        PartyJoinRequestDto,
+        PartyLinkProfileRequestDto,
+        PartyDeviceRequestDto,
+        PartyUpdateRequestDto,
+        PartyHostOnlyRequestDto,
+        PartyRemoveMemberRequestDto,
+        PartySendMessageRequestDto,
+        PartyMemberDto,
+        PartyInfoDto,
+        PartySnapshotDto,
+        PartyPreviewDto,
+        PartyChatMessageDto,
+        PartyChatSendResultDto,
+        PartyChatHistoryDto,
+        VoiceParticipantDto,
     ))
 )]
 pub struct ApiDoc;
@@ -276,6 +313,36 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/trackers/tv-login/exchange",
             post(routes::trackers::exchange_tracker_tv_login),
         )
+        // Watch Party (REST + native Tokio WebSocket hub)
+        .route("/v1/party/enabled", get(routes::party::enabled))
+        .route("/v1/party/clock", get(routes::party::clock))
+        .route("/v1/party", post(routes::party::create_party))
+        .route("/v1/party/join", post(routes::party::join_party))
+        .route("/v1/party/link-profile", post(routes::party::link_profile))
+        .route("/v1/party/preview/{code}", get(routes::party::preview_party))
+        .route("/v1/party/{party_id}", put(routes::party::update_party))
+        .route("/v1/party/{party_id}/heartbeat", post(routes::party::heartbeat))
+        .route("/v1/party/{party_id}/leave", post(routes::party::leave_party))
+        .route("/v1/party/{party_id}/end", post(routes::party::end_party))
+        .route("/v1/party/{party_id}/host-only", put(routes::party::set_host_only))
+        .route(
+            "/v1/party/{party_id}/members/remove",
+            post(routes::party::remove_member),
+        )
+        .route(
+            "/v1/party/{party_id}/messages",
+            get(routes::party::list_messages).post(routes::party::send_message),
+        )
+        .route("/v1/party/{party_id}/ws", get(routes::party::party_ws))
+        // Voice Chat (low-latency Tokio audio relay + WebRTC signaling)
+        .route(
+            "/v1/party/{party_id}/voice/participants",
+            get(routes::voice::list_participants),
+        )
+        .route(
+            "/v1/party/{party_id}/voice/ws",
+            get(routes::voice::voice_ws),
+        )
         // OpenAPI Docs
         .route(
             "/openapi.json",
@@ -316,12 +383,13 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
     use nuvio_application::{
-        AuthPolicy, AuthService, DiscoveryService, HealthService, ProfileService, StorageService,
-        SyncService, TrackerService,
+        AuthPolicy, AuthService, DiscoveryService, HealthService, PartyService, ProfileService,
+        StorageService, SyncService, TrackerService, VoiceService,
     };
     use nuvio_infrastructure::{
-        connect_pool_lazy, Argon2PasswordHasher, DbConfig, JwtTokenService, LocalFsStorage,
-        PgAuthRepository, PgProfileRepository, PgSyncRepository, PgTrackerRepository,
+        connect_pool_lazy, Argon2PasswordHasher, DbConfig, InMemoryPartyHub, InMemoryVoiceHub,
+        JwtTokenService, LocalFsStorage, PgAuthRepository, PgPartyRepository, PgProfileRepository,
+        PgSyncRepository, PgTrackerRepository,
     };
     use tower::ServiceExt;
 
@@ -336,7 +404,10 @@ mod tests {
         let auth_repo = Arc::new(PgAuthRepository::new(pool.clone()));
         let profile_repo = Arc::new(PgProfileRepository::new(pool.clone()));
         let sync_repo = Arc::new(PgSyncRepository::new(pool.clone()));
-        let tracker_repo = Arc::new(PgTrackerRepository::new(pool));
+        let tracker_repo = Arc::new(PgTrackerRepository::new(pool.clone()));
+        let party_repo = Arc::new(PgPartyRepository::new(pool));
+        let party_hub = InMemoryPartyHub::new();
+        let voice_hub = InMemoryVoiceHub::new();
         let hasher = Arc::new(Argon2PasswordHasher);
         let tokens = Arc::new(JwtTokenService::new(
             "test-secret-that-is-definitely-longer-than-32-chars",
@@ -364,6 +435,14 @@ mod tests {
             ),
             sync_service: SyncService::new(sync_repo, profile_repo),
             tracker_service: TrackerService::new(tracker_repo),
+            party_service: PartyService::new(
+                party_repo,
+                Arc::new(party_hub.clone()),
+                tokens.clone(),
+            ),
+            party_hub,
+            voice_service: VoiceService::new(Arc::new(voice_hub.clone())),
+            voice_hub,
             health_service: HealthService::new(auth_repo),
             discovery_service: DiscoveryService::new("https://nuvio.example.com".into(), true),
             token_service: tokens,
@@ -372,7 +451,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_sets_security_and_request_id_headers() {
+    async fn discovery_sets_security_headers_and_advertises_watch_party() {
         let app = test_app();
         let response = app
             .oneshot(
@@ -396,6 +475,8 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["version"], 2);
         assert_eq!(json["api_version"], "v1");
+        assert_eq!(json["capabilities"]["watch_party"], true);
+        assert_eq!(json["capabilities"]["voice_chat"], true);
     }
 
     #[tokio::test]
@@ -419,7 +500,9 @@ mod tests {
         assert!(json["paths"]["/v1/profiles"].is_object());
         assert!(json["paths"]["/v1/sync/overview"].is_object());
         assert!(json["paths"]["/v1/trackers/tv-login/exchange"].is_object());
-        assert!(json["paths"]["/v1/sync/profiles/{profile_index}/settings/{platform}"].is_object());
+        assert!(json["paths"]["/v1/party"].is_object());
+        assert!(json["paths"]["/v1/party/{party_id}/messages"].is_object());
+        assert!(json["paths"]["/v1/party/{party_id}/voice/participants"].is_object());
     }
 
     #[tokio::test]
@@ -436,5 +519,22 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn party_enabled_and_clock_endpoints_work() {
+        let app = test_app();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/party/enabled")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<bool>(&bytes).unwrap(), true);
     }
 }

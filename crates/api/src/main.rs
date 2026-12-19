@@ -5,12 +5,13 @@ use nuvio_api::build_router;
 use nuvio_api::config::AppConfig;
 use nuvio_api::state::AppState;
 use nuvio_application::{
-    AuthPolicy, AuthService, DiscoveryService, HealthService, MaintenanceService, ProfileService,
-    StorageService, SyncService, TrackerService,
+    AuthPolicy, AuthService, DiscoveryService, HealthService, MaintenanceService, PartyService,
+    ProfileService, StorageService, SyncService, TrackerService, VoiceService,
 };
 use nuvio_infrastructure::{
-    connect_pool, run_migrations, Argon2PasswordHasher, JwtTokenService, LocalFsStorage,
-    PgAuthRepository, PgProfileRepository, PgSyncRepository, PgTrackerRepository,
+    connect_pool, run_migrations, Argon2PasswordHasher, InMemoryPartyHub, InMemoryVoiceHub,
+    JwtTokenService, LocalFsStorage, PgAuthRepository, PgPartyRepository, PgProfileRepository,
+    PgSyncRepository, PgTrackerRepository,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -37,7 +38,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth_repo = Arc::new(PgAuthRepository::new(pool.clone()));
     let profile_repo = Arc::new(PgProfileRepository::new(pool.clone()));
     let sync_repo = Arc::new(PgSyncRepository::new(pool.clone()));
-    let tracker_repo = Arc::new(PgTrackerRepository::new(pool));
+    let tracker_repo = Arc::new(PgTrackerRepository::new(pool.clone()));
+    let party_repo = Arc::new(PgPartyRepository::new(pool));
+    let party_hub = InMemoryPartyHub::new();
+    let voice_hub = InMemoryVoiceHub::new();
     let password_hasher = Arc::new(Argon2PasswordHasher);
     let token_service = Arc::new(JwtTokenService::new(
         &config.jwt_secret,
@@ -104,6 +108,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         sync_service: SyncService::new(sync_repo, profile_repo),
         tracker_service: TrackerService::new(tracker_repo),
+        party_service: PartyService::new(
+            party_repo,
+            Arc::new(party_hub.clone()),
+            token_service.clone(),
+        ),
+        party_hub,
+        voice_service: VoiceService::new(Arc::new(voice_hub.clone())),
+        voice_hub,
         health_service: HealthService::new(auth_repo),
         discovery_service: DiscoveryService::new(config.public_url.clone(), !config.disable_signup),
         token_service,

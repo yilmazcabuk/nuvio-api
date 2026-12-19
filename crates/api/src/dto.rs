@@ -32,6 +32,8 @@ pub struct DiscoveryCapabilitiesDto {
     pub email_password_auth: bool,
     pub tv_login: bool,
     pub signup_enabled: bool,
+    pub watch_party: bool,
+    pub voice_chat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -56,6 +58,8 @@ impl From<DiscoveryInfo> for DiscoveryDocumentDto {
                 email_password_auth: d.capabilities.email_password_auth,
                 tv_login: d.capabilities.tv_login,
                 signup_enabled: d.capabilities.signup_enabled,
+                watch_party: d.capabilities.watch_party,
+                voice_chat: d.capabilities.voice_chat,
             },
         }
     }
@@ -750,4 +754,258 @@ pub struct TrackerTvLoginExchangeRequestDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SettingsBlobDto {
     pub settings: serde_json::Value,
+}
+
+// ============================================================================
+// Watch Party DTOs (wire-compatible with nuvio-windows PartyModels.kt)
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct PartyIdentityDto {
+    pub device_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub avatar_color: Option<String>,
+    pub profile_index: Option<i32>,
+}
+
+impl From<PartyIdentityDto> for nuvio_domain::party::PartyIdentity {
+    fn from(d: PartyIdentityDto) -> Self {
+        Self {
+            device_id: d.device_id,
+            display_name: d.display_name,
+            avatar_url: d.avatar_url,
+            avatar_color: d.avatar_color,
+            profile_index: d.profile_index,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartyCreateRequestDto {
+    pub identity: PartyIdentityDto,
+    pub media: serde_json::Value,
+    pub playback: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartyJoinRequestDto {
+    pub code: String,
+    pub identity: PartyIdentityDto,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartyLinkProfileRequestDto {
+    pub device_id: String,
+    pub profile_index: i32,
+    pub member_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartyDeviceRequestDto {
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartyUpdateRequestDto {
+    pub device_id: String,
+    pub media: Option<serde_json::Value>,
+    pub playback: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartyHostOnlyRequestDto {
+    pub device_id: String,
+    pub host_only: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartyRemoveMemberRequestDto {
+    pub device_id: String,
+    pub member_id: Uuid,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartySendMessageRequestDto {
+    pub device_id: String,
+    pub body: String,
+    pub client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PartyMemberDto {
+    pub id: Uuid,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub avatar_color: Option<String>,
+}
+
+impl From<nuvio_domain::party::PartyMember> for PartyMemberDto {
+    fn from(m: nuvio_domain::party::PartyMember) -> Self {
+        Self {
+            id: m.id,
+            display_name: m.display_name,
+            avatar_url: m.avatar_url,
+            avatar_color: m.avatar_color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PartyInfoDto {
+    pub id: Uuid,
+    pub code: String,
+    pub host_member_id: Option<Uuid>,
+    pub host_only: bool,
+    pub media: serde_json::Value,
+    pub playback: Option<serde_json::Value>,
+    pub max_members: i32,
+}
+
+impl From<nuvio_domain::party::PartyRoom> for PartyInfoDto {
+    fn from(p: nuvio_domain::party::PartyRoom) -> Self {
+        let media = serde_json::from_str(&p.media_json).unwrap_or_else(|_| serde_json::json!({}));
+        let playback = p
+            .playback_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        Self {
+            id: p.id,
+            code: p.code,
+            host_member_id: p.host_member_id,
+            host_only: p.host_only,
+            media,
+            playback,
+            max_members: p.max_members,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PartySnapshotDto {
+    pub party: Option<PartyInfoDto>,
+    pub members: Vec<PartyMemberDto>,
+    pub member_id: Option<Uuid>,
+    pub server_time_ms: i64,
+    pub error: Option<String>,
+    pub ok: Option<bool>,
+}
+
+impl From<nuvio_domain::party::PartySnapshot> for PartySnapshotDto {
+    fn from(s: nuvio_domain::party::PartySnapshot) -> Self {
+        Self {
+            party: s.party.map(Into::into),
+            members: s.members.into_iter().map(Into::into).collect(),
+            member_id: s.member_id,
+            server_time_ms: s.server_time_ms,
+            error: s.error,
+            ok: s.ok,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PartyPreviewDto {
+    pub media: Option<serde_json::Value>,
+    pub host: Option<PartyMemberDto>,
+    pub members: usize,
+    pub max_members: i32,
+    pub error: Option<String>,
+}
+
+impl From<nuvio_domain::party::PartyPreview> for PartyPreviewDto {
+    fn from(p: nuvio_domain::party::PartyPreview) -> Self {
+        Self {
+            media: p.media_json.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+            host: p.host.map(Into::into),
+            members: p.members,
+            max_members: p.max_members,
+            error: p.error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PartyChatMessageDto {
+    pub id: i64,
+    pub member_id: Uuid,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub avatar_color: Option<String>,
+    pub body: String,
+    pub client_id: Option<String>,
+    pub sent_at: i64,
+    pub mine: bool,
+}
+
+impl From<nuvio_domain::party::PartyChatMessage> for PartyChatMessageDto {
+    fn from(m: nuvio_domain::party::PartyChatMessage) -> Self {
+        Self {
+            id: m.id,
+            member_id: m.member_id,
+            name: m.name,
+            avatar_url: m.avatar_url,
+            avatar_color: m.avatar_color,
+            body: m.body,
+            client_id: m.client_id,
+            sent_at: m.sent_at,
+            mine: m.mine,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PartyChatSendResultDto {
+    pub message: Option<PartyChatMessageDto>,
+    pub error: Option<String>,
+}
+
+impl From<nuvio_domain::party::PartyChatSendResult> for PartyChatSendResultDto {
+    fn from(r: nuvio_domain::party::PartyChatSendResult) -> Self {
+        Self {
+            message: r.message.map(Into::into),
+            error: r.error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PartyChatHistoryDto {
+    pub messages: Vec<PartyChatMessageDto>,
+    pub error: Option<String>,
+}
+
+impl From<nuvio_domain::party::PartyChatHistory> for PartyChatHistoryDto {
+    fn from(h: nuvio_domain::party::PartyChatHistory) -> Self {
+        Self {
+            messages: h.messages.into_iter().map(Into::into).collect(),
+            error: h.error,
+        }
+    }
+}
+
+// ============================================================================
+// Voice Chat DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct VoiceParticipantDto {
+    pub member_id: Uuid,
+    pub display_name: String,
+    pub muted: bool,
+    pub deafened: bool,
+    pub speaking: bool,
+}
+
+impl From<nuvio_domain::voice::VoiceParticipant> for VoiceParticipantDto {
+    fn from(p: nuvio_domain::voice::VoiceParticipant) -> Self {
+        Self {
+            member_id: p.member_id,
+            display_name: p.display_name,
+            muted: p.muted,
+            deafened: p.deafened,
+            speaking: p.speaking,
+        }
+    }
 }
