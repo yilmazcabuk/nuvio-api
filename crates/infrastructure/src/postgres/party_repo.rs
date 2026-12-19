@@ -1,0 +1,771 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use nuvio_application::ports::PartyRepository;
+use nuvio_domain::party::{
+    PartyChatHistory, PartyChatMessage, PartyChatSendResult, PartyIdentity, PartyMember,
+    PartyPreview, PartyRoom, PartySnapshot,
+};
+use nuvio_domain::DomainError;
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, FromRow)]
+struct PartyRoomRow {
+    id: Uuid,
+    code: String,
+    host_user_id: Uuid,
+    host_member_id: Option<Uuid>,
+    host_only: bool,
+    max_members: i32,
+    media_json: String,
+    playback_json: Option<String>,
+    status: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<PartyRoomRow> for PartyRoom {
+    fn from(r: PartyRoomRow) -> Self {
+        Self {
+            id: r.id,
+            code: r.code,
+            host_user_id: r.host_user_id,
+            host_member_id: r.host_member_id,
+            host_only: r.host_only,
+            max_members: r.max_members,
+            media_json: r.media_json,
+            playback_json: r.playback_json,
+            status: r.status,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct PartyMemberRow {
+    id: Uuid,
+    display_name: String,
+    avatar_url: Option<String>,
+    avatar_color: Option<String>,
+}
+
+impl From<PartyMemberRow> for PartyMember {
+    fn from(r: PartyMemberRow) -> Self {
+        Self {
+            id: r.id,
+            display_name: r.display_name,
+            avatar_url: r.avatar_url,
+            avatar_color: r.avatar_color,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PgPartyRepository {
+    pool: PgPool,
+}
+
+impl PgPartyRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    fn err_snapshot(code: &str) -> PartySnapshot {
+        PartySnapshot {
+            party: None,
+            members: vec![],
+            member_id: None,
+            server_time_ms: Utc::now().timestamp_millis(),
+            error: Some(code.to_string()),
+            ok: Some(false),
+        }
+    }
+
+    async fn load_snapshot(
+        &self,
+        party_id: Uuid,
+        member_id: Option<Uuid>,
+    ) -> Result<PartySnapshot, DomainError> {
+        let party = sqlx::query_as::<_, PartyRoomRow>(
+            r#"
+            SELECT id, code, host_user_id, host_member_id, host_only, max_members,
+                   media_json::text AS media_json, playback_json::text AS playback_json,
+                   status, created_at, updated_at
+            FROM watch_parties
+            WHERE id = $1
+            "#,
+        )
+        .bind(party_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let members = sqlx::query_as::<_, PartyMemberRow>(
+            r#"
+            SELECT id, display_name, avatar_url, avatar_color
+            FROM watch_party_members
+            WHERE party_id = $1 AND status = 'active'
+            ORDER BY joined_at ASC
+            "#,
+        )
+        .bind(party_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(PartySnapshot {
+            party: party.map(Into::into),
+            members: members.into_iter().map(Into::into).collect(),
+            member_id,
+            server_time_ms: Utc::now().timestamp_millis(),
+            error: None,
+            ok: Some(true),
+        })
+    }
+}
+
+#[async_trait]
+impl PartyRepository for PgPartyRepository {
+    async fn create_party(
+        &self,
+        code: &str,
+        host_user_id: Uuid,
+        identity: &PartyIdentity,
+        media_json: &str,
+        playback_json: Option<&str>,
+        max_members: i32,
+    ) -> Result<PartySnapshot, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+        let party_id = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO watch_parties (code, host_user_id, max_members, media_json, playback_json)
+            VALUES ($1, $2, $3, $4::jsonb, $5::jsonb)
+            RETURNING id
+            "#,
+        )
+        .bind(code)
+        .bind(host_user_id)
+        .bind(max_members)
+        .bind(media_json)
+        .bind(playback_json)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        let member_id = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO watch_party_members (
+                party_id, user_id, device_id, profile_index,
+                display_name, avatar_url, avatar_color, is_host
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+            RETURNING id
+            "#,
+        )
+        .bind(party_id)
+        .bind(host_user_id)
+        .bind(&identity.device_id)
+        .bind(identity.profile_index)
+        .bind(&identity.display_name)
+        .bind(&identity.avatar_url)
+        .bind(&identity.avatar_color)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        sqlx::query("UPDATE watch_parties SET host_member_id = $2 WHERE id = $1")
+            .bind(party_id)
+            .bind(member_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(map_db_err)?;
+        self.load_snapshot(party_id, Some(member_id)).await
+    }
+
+    async fn join_party(
+        &self,
+        code: &str,
+        user_id: Uuid,
+        identity: &PartyIdentity,
+    ) -> Result<PartySnapshot, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+        let party = sqlx::query_as::<_, PartyRoomRow>(
+            r#"
+            SELECT id, code, host_user_id, host_member_id, host_only, max_members,
+                   media_json::text AS media_json, playback_json::text AS playback_json,
+                   status, created_at, updated_at
+            FROM watch_parties
+            WHERE code = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(code)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some(party) = party else {
+            return Ok(Self::err_snapshot("party_not_found"));
+        };
+        if party.status != "active" {
+            return Ok(Self::err_snapshot("party_ended"));
+        }
+
+        let existing = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, status FROM watch_party_members WHERE party_id = $1 AND device_id = $2",
+        )
+        .bind(party.id)
+        .bind(&identity.device_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        let member_id = if let Some((mid, status)) = existing {
+            if status == "removed" {
+                return Ok(Self::err_snapshot("removed"));
+            }
+            sqlx::query(
+                r#"
+                UPDATE watch_party_members
+                SET status = 'active', user_id = $2, profile_index = $3,
+                    display_name = $4, avatar_url = $5, avatar_color = $6,
+                    last_seen_at = NOW(), left_at = NULL
+                WHERE id = $1
+                "#,
+            )
+            .bind(mid)
+            .bind(user_id)
+            .bind(identity.profile_index)
+            .bind(&identity.display_name)
+            .bind(&identity.avatar_url)
+            .bind(&identity.avatar_color)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+            mid
+        } else {
+            let count = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM watch_party_members WHERE party_id = $1 AND status = 'active'",
+            )
+            .bind(party.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+            if count >= party.max_members as i64 {
+                return Ok(Self::err_snapshot("party_full"));
+            }
+
+            sqlx::query_scalar::<_, Uuid>(
+                r#"
+                INSERT INTO watch_party_members (
+                    party_id, user_id, device_id, profile_index,
+                    display_name, avatar_url, avatar_color, is_host
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE)
+                RETURNING id
+                "#,
+            )
+            .bind(party.id)
+            .bind(user_id)
+            .bind(&identity.device_id)
+            .bind(identity.profile_index)
+            .bind(&identity.display_name)
+            .bind(&identity.avatar_url)
+            .bind(&identity.avatar_color)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_db_err)?
+        };
+
+        tx.commit().await.map_err(map_db_err)?;
+        self.load_snapshot(party.id, Some(member_id)).await
+    }
+
+    async fn link_profile(
+        &self,
+        user_id: Uuid,
+        device_id: &str,
+        profile_index: i32,
+        member_id: Option<Uuid>,
+    ) -> Result<PartySnapshot, DomainError> {
+        let target = if let Some(mid) = member_id {
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                r#"
+                UPDATE watch_party_members
+                SET profile_index = $3, user_id = $2, last_seen_at = NOW()
+                WHERE id = $1 AND status = 'active'
+                RETURNING party_id, id
+                "#,
+            )
+            .bind(mid)
+            .bind(user_id)
+            .bind(profile_index)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_db_err)?
+        } else {
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                r#"
+                UPDATE watch_party_members
+                SET profile_index = $3, user_id = $2, last_seen_at = NOW()
+                WHERE id = (
+                    SELECT m.id
+                    FROM watch_party_members m
+                    JOIN watch_parties p ON p.id = m.party_id
+                    WHERE m.device_id = $1 AND m.status = 'active' AND p.status = 'active'
+                    ORDER BY m.joined_at DESC
+                    LIMIT 1
+                )
+                RETURNING party_id, id
+                "#,
+            )
+            .bind(device_id)
+            .bind(user_id)
+            .bind(profile_index)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_db_err)?
+        };
+
+        match target {
+            Some((pid, mid)) => self.load_snapshot(pid, Some(mid)).await,
+            None => Ok(Self::err_snapshot("party_not_found")),
+        }
+    }
+
+    async fn preview_party(&self, code: &str) -> Result<PartyPreview, DomainError> {
+        let party = sqlx::query_as::<_, PartyRoomRow>(
+            r#"
+            SELECT id, code, host_user_id, host_member_id, host_only, max_members,
+                   media_json::text AS media_json, playback_json::text AS playback_json,
+                   status, created_at, updated_at
+            FROM watch_parties
+            WHERE code = $1
+            "#,
+        )
+        .bind(code)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some(party) = party else {
+            return Ok(PartyPreview {
+                media_json: None,
+                host: None,
+                members: 0,
+                max_members: 0,
+                error: Some("party_not_found".into()),
+            });
+        };
+        if party.status != "active" {
+            return Ok(PartyPreview {
+                media_json: None,
+                host: None,
+                members: 0,
+                max_members: party.max_members,
+                error: Some("party_ended".into()),
+            });
+        }
+
+        let members = sqlx::query_as::<_, PartyMemberRow>(
+            r#"
+            SELECT id, display_name, avatar_url, avatar_color
+            FROM watch_party_members
+            WHERE party_id = $1 AND status = 'active'
+            ORDER BY joined_at ASC
+            "#,
+        )
+        .bind(party.id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let host = party
+            .host_member_id
+            .and_then(|hid| members.iter().find(|m| m.id == hid).cloned())
+            .map(Into::into);
+
+        Ok(PartyPreview {
+            media_json: Some(party.media_json),
+            host,
+            members: members.len(),
+            max_members: party.max_members,
+            error: None,
+        })
+    }
+
+    async fn heartbeat(&self, party_id: Uuid, device_id: &str) -> Result<PartySnapshot, DomainError> {
+        let member = sqlx::query_as::<_, (Uuid, String)>(
+            r#"
+            UPDATE watch_party_members
+            SET last_seen_at = NOW()
+            WHERE party_id = $1 AND device_id = $2
+            RETURNING id, status
+            "#,
+        )
+        .bind(party_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some((member_id, status)) = member else {
+            return Ok(Self::err_snapshot("not_member"));
+        };
+        if status == "removed" {
+            return Ok(Self::err_snapshot("removed"));
+        }
+        if status != "active" {
+            return Ok(Self::err_snapshot("not_member"));
+        }
+
+        let snap = self.load_snapshot(party_id, Some(member_id)).await?;
+        if snap.party.as_ref().map(|p| p.status.as_str()) != Some("active") {
+            return Ok(Self::err_snapshot("party_ended"));
+        }
+        Ok(snap)
+    }
+
+    async fn update_party(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        media_json: Option<&str>,
+        playback_json: Option<&str>,
+    ) -> Result<PartySnapshot, DomainError> {
+        let member = sqlx::query_as::<_, (Uuid, bool, String)>(
+            r#"
+            SELECT id, is_host, status
+            FROM watch_party_members
+            WHERE party_id = $1 AND device_id = $2
+            "#,
+        )
+        .bind(party_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some((member_id, is_host, status)) = member else {
+            return Ok(Self::err_snapshot("not_member"));
+        };
+        if status != "active" {
+            return Ok(Self::err_snapshot("not_member"));
+        }
+
+        let party = sqlx::query_as::<_, (bool, String)>(
+            "SELECT host_only, status FROM watch_parties WHERE id = $1",
+        )
+        .bind(party_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some((host_only, party_status)) = party else {
+            return Ok(Self::err_snapshot("party_not_found"));
+        };
+        if party_status != "active" {
+            return Ok(Self::err_snapshot("party_ended"));
+        }
+        if host_only && !is_host {
+            return self.load_snapshot(party_id, Some(member_id)).await;
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE watch_parties
+            SET media_json = COALESCE($2::jsonb, media_json),
+                playback_json = COALESCE($3::jsonb, playback_json),
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(party_id)
+        .bind(media_json)
+        .bind(playback_json)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        self.load_snapshot(party_id, Some(member_id)).await
+    }
+
+    async fn leave_party(&self, party_id: Uuid, device_id: &str) -> Result<PartySnapshot, DomainError> {
+        let member_id = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            UPDATE watch_party_members
+            SET status = 'left', left_at = NOW()
+            WHERE party_id = $1 AND device_id = $2
+            RETURNING id
+            "#,
+        )
+        .bind(party_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(PartySnapshot {
+            party: None,
+            members: vec![],
+            member_id,
+            server_time_ms: Utc::now().timestamp_millis(),
+            error: None,
+            ok: Some(true),
+        })
+    }
+
+    async fn end_party(&self, party_id: Uuid, device_id: &str) -> Result<PartySnapshot, DomainError> {
+        let member = sqlx::query_as::<_, (Uuid, bool)>(
+            "SELECT id, is_host FROM watch_party_members WHERE party_id = $1 AND device_id = $2 AND status = 'active'",
+        )
+        .bind(party_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some((member_id, is_host)) = member else {
+            return Ok(Self::err_snapshot("not_member"));
+        };
+        if !is_host {
+            return Ok(Self::err_snapshot("not_host"));
+        }
+
+        sqlx::query(
+            "UPDATE watch_parties SET status = 'ended', ended_at = NOW(), updated_at = NOW() WHERE id = $1",
+        )
+        .bind(party_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(PartySnapshot {
+            party: None,
+            members: vec![],
+            member_id: Some(member_id),
+            server_time_ms: Utc::now().timestamp_millis(),
+            error: None,
+            ok: Some(true),
+        })
+    }
+
+    async fn set_host_only(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        host_only: bool,
+    ) -> Result<PartySnapshot, DomainError> {
+        let member = sqlx::query_as::<_, (Uuid, bool)>(
+            "SELECT id, is_host FROM watch_party_members WHERE party_id = $1 AND device_id = $2 AND status = 'active'",
+        )
+        .bind(party_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some((member_id, is_host)) = member else {
+            return Ok(Self::err_snapshot("not_member"));
+        };
+        if !is_host {
+            return Ok(Self::err_snapshot("not_host"));
+        }
+
+        sqlx::query("UPDATE watch_parties SET host_only = $2, updated_at = NOW() WHERE id = $1")
+            .bind(party_id)
+            .bind(host_only)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+
+        self.load_snapshot(party_id, Some(member_id)).await
+    }
+
+    async fn remove_member(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        target_member_id: Uuid,
+    ) -> Result<PartySnapshot, DomainError> {
+        let host = sqlx::query_as::<_, (Uuid, bool)>(
+            "SELECT id, is_host FROM watch_party_members WHERE party_id = $1 AND device_id = $2 AND status = 'active'",
+        )
+        .bind(party_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some((host_member_id, is_host)) = host else {
+            return Ok(Self::err_snapshot("not_member"));
+        };
+        if !is_host {
+            return Ok(Self::err_snapshot("not_host"));
+        }
+        if target_member_id == host_member_id {
+            return self.load_snapshot(party_id, Some(host_member_id)).await;
+        }
+
+        sqlx::query(
+            "UPDATE watch_party_members SET status = 'removed', left_at = NOW() WHERE party_id = $1 AND id = $2",
+        )
+        .bind(party_id)
+        .bind(target_member_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        self.load_snapshot(party_id, Some(host_member_id)).await
+    }
+
+    async fn send_message(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        body: &str,
+        client_id: Option<&str>,
+        sent_at_ms: i64,
+    ) -> Result<PartyChatSendResult, DomainError> {
+        let member = sqlx::query_as::<_, PartyMemberRow>(
+            r#"
+            SELECT id, display_name, avatar_url, avatar_color
+            FROM watch_party_members
+            WHERE party_id = $1 AND device_id = $2 AND status = 'active'
+            "#,
+        )
+        .bind(party_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some(member) = member else {
+            return Ok(PartyChatSendResult {
+                message: None,
+                error: Some("not_member".into()),
+            });
+        };
+
+        let id = sqlx::query_scalar::<_, i64>(
+            r#"
+            INSERT INTO watch_party_messages (
+                party_id, member_id, display_name, avatar_url, avatar_color,
+                body, client_id, sent_at_ms
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (party_id, member_id, client_id) DO UPDATE
+                SET body = watch_party_messages.body
+            RETURNING id
+            "#,
+        )
+        .bind(party_id)
+        .bind(member.id)
+        .bind(&member.display_name)
+        .bind(&member.avatar_url)
+        .bind(&member.avatar_color)
+        .bind(body)
+        .bind(client_id)
+        .bind(sent_at_ms)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(PartyChatSendResult {
+            message: Some(PartyChatMessage {
+                id,
+                member_id: member.id,
+                name: member.display_name,
+                avatar_url: member.avatar_url,
+                avatar_color: member.avatar_color,
+                body: body.to_string(),
+                client_id: client_id.map(ToString::to_string),
+                sent_at: sent_at_ms,
+                mine: true,
+            }),
+            error: None,
+        })
+    }
+
+    async fn list_messages(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        after_id: Option<i64>,
+        limit: i64,
+    ) -> Result<PartyChatHistory, DomainError> {
+        let member_id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM watch_party_members WHERE party_id = $1 AND device_id = $2 AND status = 'active'",
+        )
+        .bind(party_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let Some(member_id) = member_id else {
+            return Ok(PartyChatHistory {
+                messages: vec![],
+                error: Some("not_member".into()),
+            });
+        };
+
+        #[derive(FromRow)]
+        struct MsgRow {
+            id: i64,
+            member_id: Uuid,
+            display_name: String,
+            avatar_url: Option<String>,
+            avatar_color: Option<String>,
+            body: String,
+            client_id: Option<String>,
+            sent_at_ms: i64,
+        }
+
+        let rows = sqlx::query_as::<_, MsgRow>(
+            r#"
+            SELECT id, member_id, display_name, avatar_url, avatar_color,
+                   body, client_id, sent_at_ms
+            FROM watch_party_messages
+            WHERE party_id = $1 AND ($2::bigint IS NULL OR id > $2)
+            ORDER BY id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(party_id)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        Ok(PartyChatHistory {
+            messages: rows
+                .into_iter()
+                .map(|r| PartyChatMessage {
+                    id: r.id,
+                    member_id: r.member_id,
+                    name: r.display_name,
+                    avatar_url: r.avatar_url,
+                    avatar_color: r.avatar_color,
+                    body: r.body,
+                    client_id: r.client_id,
+                    sent_at: r.sent_at_ms,
+                    mine: r.member_id == member_id,
+                })
+                .collect(),
+            error: None,
+        })
+    }
+}
+
+fn map_db_err(err: sqlx::Error) -> DomainError {
+    tracing::error!(error = %err, "watch party database query failed");
+    DomainError::Internal("database error".into())
+}
