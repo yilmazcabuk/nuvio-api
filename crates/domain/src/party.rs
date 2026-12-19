@@ -1,0 +1,207 @@
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use crate::DomainError;
+
+pub const DEFAULT_MAX_PARTY_MEMBERS: i32 = 6;
+pub const MAX_CHAT_MESSAGE_LEN: usize = 500;
+pub const MAX_CHAT_HISTORY_LIMIT: i64 = 100;
+pub const MAX_DISPLAY_NAME_LEN: usize = 64;
+
+/// Validated, normalized watch party room code (uppercase alphanumeric, 4–12 chars).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PartyCode(String);
+
+impl PartyCode {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        let normalized: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if !(4..=12).contains(&normalized.len()) {
+            return Err(DomainError::Validation("invalid party code".into()));
+        }
+        Ok(Self(normalized))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Validated chat message body (trimmed, 1..=500 chars).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessageBody(String);
+
+impl ChatMessageBody {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        let trimmed = raw.trim();
+        let len = trimmed.chars().count();
+        if len == 0 {
+            return Err(DomainError::Validation("message body cannot be empty".into()));
+        }
+        if len > MAX_CHAT_MESSAGE_LEN {
+            return Err(DomainError::Validation(format!(
+                "message body exceeds {MAX_CHAT_MESSAGE_LEN} characters"
+            )));
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PartyIdentity {
+    pub device_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub avatar_color: Option<String>,
+    pub profile_index: Option<i32>,
+}
+
+impl PartyIdentity {
+    pub fn validate(mut self) -> Result<Self, DomainError> {
+        self.device_id = self.device_id.trim().to_string();
+        if self.device_id.is_empty() || self.device_id.len() > 128 {
+            return Err(DomainError::Validation("invalid device_id".into()));
+        }
+        self.display_name = self
+            .display_name
+            .trim()
+            .chars()
+            .take(MAX_DISPLAY_NAME_LEN)
+            .collect();
+        if let Some(idx) = self.profile_index {
+            if !(1..=6).contains(&idx) {
+                return Err(DomainError::Validation(
+                    "profile_index must be between 1 and 6".into(),
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PartyMember {
+    pub id: Uuid,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub avatar_color: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartyRoom {
+    pub id: Uuid,
+    pub code: String,
+    pub host_user_id: Uuid,
+    pub host_member_id: Option<Uuid>,
+    pub host_only: bool,
+    pub max_members: i32,
+    pub media_json: String,
+    pub playback_json: Option<String>,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartySnapshot {
+    pub party: Option<PartyRoom>,
+    pub members: Vec<PartyMember>,
+    pub member_id: Option<Uuid>,
+    pub server_time_ms: i64,
+    pub error: Option<String>,
+    pub ok: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartyPreview {
+    pub media_json: Option<String>,
+    pub host: Option<PartyMember>,
+    pub members: usize,
+    pub max_members: i32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartyChatMessage {
+    pub id: i64,
+    pub member_id: Uuid,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub avatar_color: Option<String>,
+    pub body: String,
+    pub client_id: Option<String>,
+    pub sent_at: i64,
+    pub mine: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartyChatSendResult {
+    pub message: Option<PartyChatMessage>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartyChatHistory {
+    pub messages: Vec<PartyChatMessage>,
+    pub error: Option<String>,
+}
+
+/// Real-time event broadcast inside a party room over WebSocket.
+#[derive(Debug, Clone)]
+pub struct PartyRealtimeEvent {
+    pub event: String,
+    pub payload_json: String,
+    pub sender_member_id: Option<Uuid>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_party_code() {
+        assert_eq!(PartyCode::parse(" ab-12c ").unwrap().as_str(), "AB12C");
+        assert!(PartyCode::parse("ab").is_err());
+        assert!(PartyCode::parse("ABCDEFGHIJKLM").is_err());
+    }
+
+    #[test]
+    fn validates_chat_message_body() {
+        assert_eq!(ChatMessageBody::parse("  hello  ").unwrap().as_str(), "hello");
+        assert!(ChatMessageBody::parse("   ").is_err());
+        let too_long = "a".repeat(MAX_CHAT_MESSAGE_LEN + 1);
+        assert!(ChatMessageBody::parse(&too_long).is_err());
+    }
+
+    #[test]
+    fn validates_party_identity() {
+        let id = PartyIdentity {
+            device_id: " dev-1 ".into(),
+            display_name: "Alice".into(),
+            avatar_url: None,
+            avatar_color: Some("#1E88E5".into()),
+            profile_index: Some(1),
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(id.device_id, "dev-1");
+
+        assert!(PartyIdentity {
+            device_id: "".into(),
+            display_name: "A".into(),
+            avatar_url: None,
+            avatar_color: None,
+            profile_index: None,
+        }
+        .validate()
+        .is_err());
+    }
+}

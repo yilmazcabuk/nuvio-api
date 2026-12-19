@@ -3,6 +3,8 @@ pub struct DiscoveryCapabilities {
     pub email_password_auth: bool,
     pub tv_login: bool,
     pub signup_enabled: bool,
+    pub watch_party: bool,
+    pub voice_chat: bool,
 }
 
 #[derive(Debug, Clone)]
