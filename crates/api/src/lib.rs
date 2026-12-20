@@ -91,6 +91,7 @@ impl Modify for SecurityAddon {
         routes::profiles::clear_pin,
         routes::profiles::reset_pin_with_password,
         routes::profiles::list_avatar_catalog,
+        routes::profiles::list_backgrounds,
         routes::storage::upload_profile_avatar,
         routes::storage::get_public_object,
         routes::sync::overview,
@@ -98,11 +99,11 @@ impl Modify for SecurityAddon {
         routes::sync::delete_watch_progress,
         routes::sync::pull_watch_progress_snapshot,
         routes::sync::pull_watch_progress_deltas,
-        routes::sync::push_library,
         routes::sync::push_watched,
         routes::sync::delete_watched,
         routes::sync::pull_watched_snapshot,
         routes::sync::pull_watched_deltas,
+        routes::sync::push_library,
         routes::sync::delete_library_item,
         routes::sync::pull_library_snapshot,
         routes::sync::pull_library_deltas,
@@ -160,6 +161,7 @@ impl Modify for SecurityAddon {
         VerifyPinResponseDto,
         ClearPinRequestDto,
         ResetPinWithPasswordRequestDto,
+        routes::profiles::BackgroundDto,
         AvatarCatalogEntryDto,
         UploadedAssetDto,
         ProfileSyncCursorDto,
@@ -170,9 +172,9 @@ impl Modify for SecurityAddon {
         WatchProgressDeltaDto,
         WatchProgressSnapshotDto,
         WatchProgressDeltaPageDto,
+        WatchedItemDto, WatchedDeltaDto, WatchedDeltaPageDto, WatchedSnapshotDto, PushWatchedRequestDto,
         LibraryItemDto,
         PushLibraryRequestDto,
-        WatchedItemDto, WatchedDeltaDto, WatchedDeltaPageDto, WatchedSnapshotDto, PushWatchedRequestDto,
         LibraryDeltaDto,
         LibrarySnapshotDto,
         LibraryDeltaPageDto,
@@ -237,28 +239,56 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/me", get(routes::auth::me))
         .route("/v1/auth/me", delete(routes::auth::delete_account))
         .route("/v1/auth/sessions", get(routes::auth::list_sessions))
-        .route("/v1/auth/tv-login/start", post(routes::auth::start_tv_login))
+        .route(
+            "/v1/auth/tv-login/start",
+            post(routes::auth::start_tv_login),
+        )
         .route("/v1/auth/tv-login/poll", get(routes::auth::poll_tv_login))
-        .route("/v1/auth/tv-login/approve", post(routes::auth::approve_tv_login))
-        .route("/v1/auth/tv-login/exchange", post(routes::auth::exchange_tv_login))
+        .route(
+            "/v1/auth/tv-login/approve",
+            post(routes::auth::approve_tv_login),
+        )
+        .route(
+            "/v1/auth/tv-login/exchange",
+            post(routes::auth::exchange_tv_login),
+        )
         // Profiles & PINs
         .route("/v1/profiles", get(routes::profiles::list_profiles))
         .route("/v1/profiles", put(routes::profiles::upsert_profiles))
-        .route("/v1/profiles/{profile_index}", delete(routes::profiles::delete_profile))
-        .route("/v1/profiles/{profile_index}/pin", put(routes::profiles::set_pin))
-        .route("/v1/profiles/{profile_index}/pin/verify", post(routes::profiles::verify_pin))
-        .route("/v1/profiles/{profile_index}/pin/clear", post(routes::profiles::clear_pin))
+        .route(
+            "/v1/profiles/{profile_index}",
+            delete(routes::profiles::delete_profile),
+        )
+        .route(
+            "/v1/profiles/{profile_index}/pin",
+            put(routes::profiles::set_pin),
+        )
+        .route(
+            "/v1/profiles/{profile_index}/pin/verify",
+            post(routes::profiles::verify_pin),
+        )
+        .route(
+            "/v1/profiles/{profile_index}/pin/clear",
+            post(routes::profiles::clear_pin),
+        )
         .route(
             "/v1/profiles/{profile_index}/pin/reset",
             post(routes::profiles::reset_pin_with_password),
         )
-        .route("/v1/avatars/catalog", get(routes::profiles::list_avatar_catalog))
+        .route("/v1/backgrounds/catalog", get(routes::profiles::list_backgrounds))
+        .route(
+            "/v1/avatars/catalog",
+            get(routes::profiles::list_avatar_catalog),
+        )
         // Storage
         .route(
             "/v1/profiles/{profile_index}/avatar",
             put(routes::storage::upload_profile_avatar),
         )
-        .route("/v1/storage/{bucket}/{*key}", get(routes::storage::get_public_object))
+        .route(
+            "/v1/storage/{bucket}/{*key}",
+            get(routes::storage::get_public_object),
+        )
         // High-Performance Sync Engine
         .route("/v1/sync/overview", get(routes::sync::overview))
         .route(
@@ -272,6 +302,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/sync/profiles/{profile_index}/watch-progress/{progress_key}",
             delete(routes::sync::delete_watch_progress),
+        )
+        .route(
+            "/v1/sync/profiles/{profile_index}/watched",
+            get(routes::sync::pull_watched_snapshot).put(routes::sync::push_watched),
+        )
+        .route(
+            "/v1/sync/profiles/{profile_index}/watched/delete",
+            post(routes::sync::delete_watched),
+        )
+        .route(
+            "/v1/sync/profiles/{profile_index}/watched/deltas",
+            get(routes::sync::pull_watched_deltas),
         )
         .route(
             "/v1/sync/profiles/{profile_index}/library",
@@ -303,18 +345,6 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::trackers::list_tracker_tokens),
         )
         .route(
-        .route(
-            "/v1/sync/profiles/{profile_index}/watched",
-            get(routes::sync::pull_watched_snapshot).put(routes::sync::push_watched),
-        )
-        .route(
-            "/v1/sync/profiles/{profile_index}/watched/delete",
-            post(routes::sync::delete_watched),
-        )
-        .route(
-            "/v1/sync/profiles/{profile_index}/watched/deltas",
-            get(routes::sync::pull_watched_deltas),
-        )
             "/v1/trackers/profiles/{profile_index}/{tracker}/tokens",
             put(routes::trackers::upsert_tracker_token)
                 .delete(routes::trackers::delete_tracker_token),

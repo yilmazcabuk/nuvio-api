@@ -15,6 +15,8 @@ struct ProfileRow {
     avatar_color_hex: String,
     avatar_id: Option<String>,
     avatar_url: Option<String>,
+    profile_background_id: Option<String>,
+    profile_background_url: Option<String>,
     uses_primary_addons: bool,
     uses_primary_plugins: bool,
     pin_enabled: bool,
@@ -35,6 +37,8 @@ impl From<ProfileRow> for Profile {
             avatar_color_hex: r.avatar_color_hex,
             avatar_id: r.avatar_id,
             avatar_url: r.avatar_url,
+            profile_background_id: r.profile_background_id,
+            profile_background_url: r.profile_background_url,
             uses_primary_addons: r.uses_primary_addons,
             uses_primary_plugins: r.uses_primary_plugins,
             pin_enabled: r.pin_enabled,
@@ -87,6 +91,7 @@ impl ProfileRepository for PgProfileRepository {
         let rows = sqlx::query_as::<_, ProfileRow>(
             r#"
             SELECT id, user_id, profile_index, name, avatar_color_hex, avatar_id, avatar_url,
+                   profile_background_id, profile_background_url,
                    uses_primary_addons, uses_primary_plugins, pin_enabled, pin_hash,
                    failed_pin_attempts, pin_locked_until, created_at, updated_at
             FROM profiles
@@ -110,6 +115,7 @@ impl ProfileRepository for PgProfileRepository {
         let row = sqlx::query_as::<_, ProfileRow>(
             r#"
             SELECT id, user_id, profile_index, name, avatar_color_hex, avatar_id, avatar_url,
+                   profile_background_id, profile_background_url,
                    uses_primary_addons, uses_primary_plugins, pin_enabled, pin_hash,
                    failed_pin_attempts, pin_locked_until, created_at, updated_at
             FROM profiles
@@ -137,15 +143,18 @@ impl ProfileRepository for PgProfileRepository {
                 r#"
                 INSERT INTO profiles (
                     user_id, profile_index, name, avatar_color_hex,
-                    avatar_id, avatar_url, uses_primary_addons, uses_primary_plugins
+                    avatar_id, avatar_url, uses_primary_addons, uses_primary_plugins,
+                    profile_background_id, profile_background_url
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $10, $11)
                 ON CONFLICT (user_id, profile_index)
                 DO UPDATE SET
                     name = EXCLUDED.name,
                     avatar_color_hex = EXCLUDED.avatar_color_hex,
                     uses_primary_addons = EXCLUDED.uses_primary_addons,
                     uses_primary_plugins = EXCLUDED.uses_primary_plugins,
+                    profile_background_id = CASE WHEN $12 THEN EXCLUDED.profile_background_id ELSE profiles.profile_background_id END,
+                    profile_background_url = CASE WHEN $12 THEN EXCLUDED.profile_background_url ELSE profiles.profile_background_url END,
                     avatar_url = CASE
                         WHEN EXCLUDED.avatar_url IS NOT NULL THEN EXCLUDED.avatar_url
                         WHEN $9 THEN NULL
@@ -168,6 +177,9 @@ impl ProfileRepository for PgProfileRepository {
             .bind(item.uses_primary_addons)
             .bind(item.uses_primary_plugins)
             .bind(item.avatar_url_provided)
+            .bind(&item.profile_background_id)
+            .bind(&item.profile_background_url)
+            .bind(item.background_provided)
             .execute(&mut *tx)
             .await
             .map_err(map_db_err)?;
@@ -176,6 +188,7 @@ impl ProfileRepository for PgProfileRepository {
         let rows = sqlx::query_as::<_, ProfileRow>(
             r#"
             SELECT id, user_id, profile_index, name, avatar_color_hex, avatar_id, avatar_url,
+                   profile_background_id, profile_background_url,
                    uses_primary_addons, uses_primary_plugins, pin_enabled, pin_hash,
                    failed_pin_attempts, pin_locked_until, created_at, updated_at
             FROM profiles

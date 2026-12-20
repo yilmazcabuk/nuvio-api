@@ -22,7 +22,10 @@ pub struct UpsertProfileCommand {
     pub avatar_color_hex: Option<String>,
     pub avatar_id: Option<String>,
     pub avatar_url: Option<String>,
+    pub profile_background_id: Option<String>,
+    pub profile_background_url: Option<String>,
     pub avatar_url_provided: bool,
+    pub background_provided: bool,
     pub uses_primary_addons: bool,
     pub uses_primary_plugins: bool,
 }
@@ -86,6 +89,19 @@ impl ProfileService {
                     .map(ToString::to_string)
             };
 
+            let background_url = cmd
+                .profile_background_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(url) = background_url {
+                if url.len() > 2048
+                    || url.chars().any(char::is_whitespace)
+                    || !(url.starts_with("https://") || url.starts_with("http://"))
+                {
+                    return Err(DomainError::Validation("invalid background URL".into()));
+                }
+            }
             inputs.push(UpsertProfileInput {
                 profile_index: idx,
                 name,
@@ -93,6 +109,13 @@ impl ProfileService {
                 avatar_id,
                 avatar_url,
                 avatar_url_provided: cmd.avatar_url_provided,
+                background_provided: cmd.background_provided,
+                profile_background_id: if background_url.is_some() {
+                    None
+                } else {
+                    cmd.profile_background_id
+                },
+                profile_background_url: background_url.map(str::to_owned),
                 uses_primary_addons: !idx.is_primary() && cmd.uses_primary_addons,
                 uses_primary_plugins: !idx.is_primary() && cmd.uses_primary_plugins,
             });
@@ -208,7 +231,9 @@ impl ProfileService {
             .await?;
 
         if matched {
-            self.profiles.reset_pin_failures(user_id, idx.value()).await?;
+            self.profiles
+                .reset_pin_failures(user_id, idx.value())
+                .await?;
             return Ok(PinVerificationOutcome {
                 unlocked: true,
                 retry_after_seconds: 0,
@@ -347,6 +372,8 @@ mod tests {
                     avatar_color_hex: "#1E88E5".into(),
                     avatar_id: None,
                     avatar_url: None,
+                    profile_background_id: None,
+                    profile_background_url: None,
                     uses_primary_addons: false,
                     uses_primary_plugins: false,
                     pin_enabled: false,
@@ -413,6 +440,8 @@ mod tests {
                             avatar_color_hex: inp.avatar_color_hex.clone(),
                             avatar_id: inp.avatar_id.clone(),
                             avatar_url: inp.avatar_url.clone(),
+                            profile_background_id: inp.profile_background_id.clone(),
+                            profile_background_url: inp.profile_background_url.clone(),
                             uses_primary_addons: inp.uses_primary_addons,
                             uses_primary_plugins: inp.uses_primary_plugins,
                             pin_enabled: false,
@@ -479,7 +508,12 @@ mod tests {
             failed_attempts: i32,
             locked_until: Option<DateTime<Utc>>,
         ) -> Result<(), DomainError> {
-            if let Some(p) = self.profiles.lock().unwrap().get_mut(&(user_id, profile_index)) {
+            if let Some(p) = self
+                .profiles
+                .lock()
+                .unwrap()
+                .get_mut(&(user_id, profile_index))
+            {
                 p.failed_pin_attempts = failed_attempts;
                 p.pin_locked_until = locked_until;
             }
@@ -491,7 +525,12 @@ mod tests {
             user_id: Uuid,
             profile_index: i32,
         ) -> Result<(), DomainError> {
-            if let Some(p) = self.profiles.lock().unwrap().get_mut(&(user_id, profile_index)) {
+            if let Some(p) = self
+                .profiles
+                .lock()
+                .unwrap()
+                .get_mut(&(user_id, profile_index))
+            {
                 p.failed_pin_attempts = 0;
                 p.pin_locked_until = None;
             }
@@ -509,7 +548,11 @@ mod tests {
 
     #[async_trait]
     impl AuthRepository for StubAuthRepo {
-        async fn create_user_with_default_profile(&self, _: &str, _: &str) -> Result<User, DomainError> {
+        async fn create_user_with_default_profile(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<User, DomainError> {
             unimplemented!()
         }
         async fn find_user_by_email(&self, _: &str) -> Result<Option<User>, DomainError> {
@@ -524,7 +567,12 @@ mod tests {
         async fn create_refresh_session(&self, _: &NewRefreshSession) -> Result<Uuid, DomainError> {
             unimplemented!()
         }
-        async fn rotate_refresh_session(&self, _: &str, _: &str, _: DateTime<Utc>) -> Result<RotatedSession, DomainError> {
+        async fn rotate_refresh_session(
+            &self,
+            _: &str,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<RotatedSession, DomainError> {
             unimplemented!()
         }
         async fn revoke_refresh_token(&self, _: &str) -> Result<(), DomainError> {
@@ -533,10 +581,20 @@ mod tests {
         async fn list_active_sessions(&self, _: Uuid) -> Result<Vec<ActiveSession>, DomainError> {
             Ok(vec![])
         }
-        async fn create_tv_login_session(&self, _: &str, _: &str, _: Option<&str>, _: DateTime<Utc>) -> Result<i32, DomainError> {
+        async fn create_tv_login_session(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: DateTime<Utc>,
+        ) -> Result<i32, DomainError> {
             unimplemented!()
         }
-        async fn poll_tv_login_session(&self, _: &str, _: &str) -> Result<TvLoginStatus, DomainError> {
+        async fn poll_tv_login_session(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<TvLoginStatus, DomainError> {
             unimplemented!()
         }
         async fn approve_tv_login_session(&self, _: &str, _: Uuid) -> Result<(), DomainError> {
@@ -554,7 +612,11 @@ mod tests {
         async fn hash_password(&self, password: String) -> Result<String, DomainError> {
             Ok(format!("h:{password}"))
         }
-        async fn verify_password(&self, password: String, hash: String) -> Result<bool, DomainError> {
+        async fn verify_password(
+            &self,
+            password: String,
+            hash: String,
+        ) -> Result<bool, DomainError> {
             Ok(hash == format!("h:{password}"))
         }
     }
@@ -595,6 +657,9 @@ mod tests {
                     avatar_id: None,
                     avatar_url: None,
                     avatar_url_provided: false,
+                    background_provided: true,
+                    profile_background_id: Some("sky-ember".into()),
+                    profile_background_url: None,
                     uses_primary_addons: true,
                     uses_primary_plugins: false,
                 }],
@@ -603,6 +668,7 @@ mod tests {
             .unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].name, "Kids");
+        assert_eq!(list[1].profile_background_id.as_deref(), Some("sky-ember"));
         assert!(list[1].uses_primary_addons);
 
         svc.delete_profile(user_id, 2).await.unwrap();

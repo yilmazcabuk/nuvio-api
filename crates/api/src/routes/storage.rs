@@ -62,6 +62,16 @@ pub async fn get_public_object(
     Path((bucket, key)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    if let Some((mime, bytes)) = builtin_cosmetic(&bucket, &key) {
+        return Ok((
+            [
+                (CONTENT_TYPE, mime),
+                (CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
     let obj = state
         .storage_service
         .get_public_object(&bucket, &key)
@@ -89,4 +99,40 @@ pub async fn get_public_object(
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
     Ok(resp)
+}
+
+fn builtin_cosmetic(bucket: &str, key: &str) -> Option<(&'static str, &'static [u8])> {
+    match (bucket, key) {
+        ("avatars", "sky/ember.png") => {
+            Some(("image/png", include_bytes!("../../assets/ember.png")))
+        }
+        ("membership-profile-backgrounds", "sky/ember.jpg") => {
+            Some(("image/jpeg", include_bytes!("../../assets/ember.jpg")))
+        }
+        ("avatars", "sky/lagoon.png") => {
+            Some(("image/png", include_bytes!("../../assets/lagoon.png")))
+        }
+        ("membership-profile-backgrounds", "sky/lagoon.jpg") => {
+            Some(("image/jpeg", include_bytes!("../../assets/lagoon.jpg")))
+        }
+        ("avatars", "sky/orchid.png") => {
+            Some(("image/png", include_bytes!("../../assets/orchid.png")))
+        }
+        ("membership-profile-backgrounds", "sky/orchid.jpg") => {
+            Some(("image/jpeg", include_bytes!("../../assets/orchid.jpg")))
+        }
+        ("avatars", "sky/glacier.png") => {
+            Some(("image/png", include_bytes!("../../assets/glacier.png")))
+        }
+        ("membership-profile-backgrounds", "sky/glacier.jpg") => {
+            Some(("image/jpeg", include_bytes!("../../assets/glacier.jpg")))
+        }
+        ("avatars", "sky/eclipse.png") => {
+            Some(("image/png", include_bytes!("../../assets/eclipse.png")))
+        }
+        ("membership-profile-backgrounds", "sky/eclipse.jpg") => {
+            Some(("image/jpeg", include_bytes!("../../assets/eclipse.jpg")))
+        }
+        _ => None,
+    }
 }

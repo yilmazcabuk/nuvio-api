@@ -25,7 +25,10 @@ pub async fn list_profiles(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
 ) -> Result<Json<Vec<ProfileDto>>, ApiError> {
-    let profiles = state.profile_service.list_profiles(identity.user_id).await?;
+    let profiles = state
+        .profile_service
+        .list_profiles(identity.user_id)
+        .await?;
     Ok(Json(profiles.into_iter().map(Into::into).collect()))
 }
 
@@ -61,6 +64,10 @@ pub async fn upsert_profiles(
                 avatar_id: p.avatar_id,
                 avatar_url,
                 avatar_url_provided,
+                background_provided: p.profile_background_id.is_some()
+                    || p.profile_background_url.is_some(),
+                profile_background_id: p.profile_background_id.flatten(),
+                profile_background_url: p.profile_background_url.flatten(),
                 uses_primary_addons: p.uses_primary_addons,
                 uses_primary_plugins: p.uses_primary_plugins,
             }
@@ -217,4 +224,53 @@ pub async fn list_avatar_catalog(
 ) -> Result<Json<Vec<AvatarCatalogEntryDto>>, ApiError> {
     let entries = state.profile_service.list_avatar_catalog().await?;
     Ok(Json(entries.into_iter().map(Into::into).collect()))
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct BackgroundDto {
+    id: &'static str,
+    display_name: &'static str,
+    storage_path: &'static str,
+    asset_version: i32,
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/backgrounds/catalog",
+    tag = "profiles",
+    responses((status = 200, description = "Built-in profile backgrounds", body = [BackgroundDto]))
+)]
+pub async fn list_backgrounds() -> Json<Vec<BackgroundDto>> {
+    Json(vec![
+        BackgroundDto {
+            id: "sky-ember",
+            display_name: "Ember",
+            storage_path: "sky/ember.jpg",
+            asset_version: 1,
+        },
+        BackgroundDto {
+            id: "sky-lagoon",
+            display_name: "Lagoon",
+            storage_path: "sky/lagoon.jpg",
+            asset_version: 1,
+        },
+        BackgroundDto {
+            id: "sky-orchid",
+            display_name: "Orchid",
+            storage_path: "sky/orchid.jpg",
+            asset_version: 1,
+        },
+        BackgroundDto {
+            id: "sky-glacier",
+            display_name: "Glacier",
+            storage_path: "sky/glacier.jpg",
+            asset_version: 1,
+        },
+        BackgroundDto {
+            id: "sky-eclipse",
+            display_name: "Eclipse",
+            storage_path: "sky/eclipse.jpg",
+            asset_version: 1,
+        },
+    ])
 }

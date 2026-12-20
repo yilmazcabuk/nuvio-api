@@ -243,6 +243,8 @@ pub struct ProfileDto {
     pub avatar_color_hex: String,
     pub avatar_id: Option<String>,
     pub avatar_url: Option<String>,
+    pub profile_background_id: Option<String>,
+    pub profile_background_url: Option<String>,
     pub uses_primary_addons: bool,
     pub uses_primary_plugins: bool,
     pub pin_enabled: bool,
@@ -259,6 +261,8 @@ impl From<nuvio_domain::profile::ProfileSummary> for ProfileDto {
             avatar_color_hex: p.avatar_color_hex,
             avatar_id: p.avatar_id,
             avatar_url: p.avatar_url,
+            profile_background_id: p.profile_background_id,
+            profile_background_url: p.profile_background_url,
             uses_primary_addons: p.uses_primary_addons,
             uses_primary_plugins: p.uses_primary_plugins,
             pin_enabled: p.pin_enabled,
@@ -277,6 +281,10 @@ pub struct UpsertProfileItemDto {
     pub avatar_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_nullable")]
     pub avatar_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub profile_background_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub profile_background_url: Option<Option<String>>,
     #[serde(default)]
     pub uses_primary_addons: bool,
     #[serde(default)]
@@ -498,14 +506,6 @@ pub struct WatchProgressDeltaPageDto {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
-pub struct LibraryItemDto {
-    pub content_id: String,
-    pub content_type: String,
-    #[serde(default)]
-    pub name: String,
-    pub poster: Option<String>,
-    #[serde(default = "default_poster_shape")]
-#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct WatchedItemDto {
     pub content_id: String,
     pub content_type: String,
@@ -568,6 +568,14 @@ pub struct WatchedDeltaPageDto {
     pub has_more: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct LibraryItemDto {
+    pub content_id: String,
+    pub content_type: String,
+    #[serde(default)]
+    pub name: String,
+    pub poster: Option<String>,
+    #[serde(default = "default_poster_shape")]
     pub poster_shape: String,
     pub background: Option<String>,
     pub description: Option<String>,
@@ -578,6 +586,9 @@ pub struct WatchedDeltaPageDto {
     pub addon_base_url: Option<String>,
     #[serde(default)]
     pub added_at: i64,
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_updated_at: i64,
 }
 
 fn default_poster_shape() -> String {
@@ -586,9 +597,6 @@ fn default_poster_shape() -> String {
 
 impl From<LibraryItemDto> for nuvio_domain::sync::LibraryItem {
     fn from(d: LibraryItemDto) -> Self {
-    pub status: Option<String>,
-    #[serde(default)]
-    pub status_updated_at: i64,
         Self {
             content_id: d.content_id,
             content_type: d.content_type,
@@ -602,6 +610,8 @@ impl From<LibraryItemDto> for nuvio_domain::sync::LibraryItem {
             genres: d.genres,
             addon_base_url: d.addon_base_url,
             added_at: d.added_at,
+            status: d.status,
+            status_updated_at: d.status_updated_at,
         }
     }
 }
@@ -610,8 +620,6 @@ impl From<nuvio_domain::sync::LibraryItem> for LibraryItemDto {
     fn from(i: nuvio_domain::sync::LibraryItem) -> Self {
         Self {
             content_id: i.content_id,
-            status: d.status,
-            status_updated_at: d.status_updated_at,
             content_type: i.content_type,
             name: i.name,
             poster: i.poster,
@@ -623,6 +631,8 @@ impl From<nuvio_domain::sync::LibraryItem> for LibraryItemDto {
             genres: i.genres,
             addon_base_url: i.addon_base_url,
             added_at: i.added_at,
+            status: i.status,
+            status_updated_at: i.status_updated_at,
         }
     }
 }
@@ -631,8 +641,6 @@ impl From<nuvio_domain::sync::LibraryItem> for LibraryItemDto {
 pub struct PushLibraryRequestDto {
     pub items: Vec<LibraryItemDto>,
 }
-            status: i.status,
-            status_updated_at: i.status_updated_at,
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct LibraryDeltaDto {
