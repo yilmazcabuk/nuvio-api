@@ -80,6 +80,8 @@ pub struct LibraryItem {
     pub genres: Vec<String>,
     pub addon_base_url: Option<String>,
     pub added_at: i64,
+    pub status: Option<String>,
+    pub status_updated_at: i64,
 }
 
 #[derive(Debug, Clone)]

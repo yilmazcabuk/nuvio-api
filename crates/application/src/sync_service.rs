@@ -5,7 +5,7 @@ use nuvio_domain::profile::ProfileIndex;
 use nuvio_domain::sync::{
     clamp_delta_limit, normalize_progress_key, validate_batch_len, AddonEntry, DeltaPage,
     LibraryItem, LibraryItemDelta, PluginEntry, SyncOverview, SyncPushResult, WatchProgressDelta,
-    WatchProgressEntry,
+    WatchProgressEntry, WatchedItem, WatchedItemDelta,
 };
 use nuvio_domain::DomainError;
 use uuid::Uuid;
@@ -96,6 +96,58 @@ impl SyncService {
         let idx = ProfileIndex::parse(raw_profile_index)?;
         self.sync_repo
             .pull_watch_progress_deltas(
+                user_id,
+                idx.value(),
+                since_event_id.max(0),
+                clamp_delta_limit(limit),
+            )
+            .await
+    }
+
+    pub async fn apply_watched_items(
+        &self,
+        user_id: Uuid,
+        raw_profile_index: i32,
+        operation: nuvio_domain::sync::DeltaOperation,
+        items: Vec<WatchedItem>,
+    ) -> Result<SyncPushResult, DomainError> {
+        let idx = ProfileIndex::parse(raw_profile_index)?;
+        validate_batch_len(items.len())?;
+
+        for item in &items {
+            if item.content_id.trim().is_empty() || item.content_type.trim().is_empty() {
+                return Err(DomainError::Validation(
+                    "content_id and content_type are required".into(),
+                ));
+            }
+        }
+
+        self.sync_repo
+            .apply_watched_items_batch(user_id, idx.value(), operation, &items)
+            .await
+    }
+
+    pub async fn pull_watched_snapshot(
+        &self,
+        user_id: Uuid,
+        raw_profile_index: i32,
+    ) -> Result<(Vec<WatchedItem>, i64), DomainError> {
+        let idx = ProfileIndex::parse(raw_profile_index)?;
+        self.sync_repo
+            .list_watched_snapshot(user_id, idx.value())
+            .await
+    }
+
+    pub async fn pull_watched_deltas(
+        &self,
+        user_id: Uuid,
+        raw_profile_index: i32,
+        since_event_id: i64,
+        limit: Option<i64>,
+    ) -> Result<DeltaPage<WatchedItemDelta>, DomainError> {
+        let idx = ProfileIndex::parse(raw_profile_index)?;
+        self.sync_repo
+            .pull_watched_deltas(
                 user_id,
                 idx.value(),
                 since_event_id.max(0),
@@ -209,7 +261,9 @@ impl SyncService {
     ) -> Result<Vec<PluginEntry>, DomainError> {
         let idx = ProfileIndex::parse(raw_profile_index)?;
         let effective_profile = self.resolve_plugin_profile_id(user_id, idx).await?;
-        self.sync_repo.list_plugins(user_id, effective_profile).await
+        self.sync_repo
+            .list_plugins(user_id, effective_profile)
+            .await
     }
 
     pub async fn replace_plugins(
@@ -366,11 +420,20 @@ mod tests {
             })
         }
 
-        async fn delete_library_item(&self, _: Uuid, _: i32, _: &str) -> Result<Option<i64>, DomainError> {
+        async fn delete_library_item(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: &str,
+        ) -> Result<Option<i64>, DomainError> {
             Ok(None)
         }
 
-        async fn list_library_snapshot(&self, _: Uuid, _: i32) -> Result<(Vec<LibraryItem>, i64), DomainError> {
+        async fn list_library_snapshot(
+            &self,
+            _: Uuid,
+            _: i32,
+        ) -> Result<(Vec<LibraryItem>, i64), DomainError> {
             Ok((vec![], 0))
         }
 
@@ -388,7 +451,46 @@ mod tests {
             })
         }
 
-        async fn list_addons(&self, user_id: Uuid, profile_id: i32) -> Result<Vec<AddonEntry>, DomainError> {
+        async fn apply_watched_items_batch(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: DeltaOperation,
+            items: &[WatchedItem],
+        ) -> Result<SyncPushResult, DomainError> {
+            Ok(SyncPushResult {
+                applied: items.len(),
+                latest_event_id: items.len() as i64,
+            })
+        }
+
+        async fn list_watched_snapshot(
+            &self,
+            _: Uuid,
+            _: i32,
+        ) -> Result<(Vec<WatchedItem>, i64), DomainError> {
+            Ok((vec![], 0))
+        }
+
+        async fn pull_watched_deltas(
+            &self,
+            _: Uuid,
+            _: i32,
+            since: i64,
+            _: i64,
+        ) -> Result<DeltaPage<WatchedItemDelta>, DomainError> {
+            Ok(DeltaPage {
+                events: vec![],
+                next_cursor: since,
+                has_more: false,
+            })
+        }
+
+        async fn list_addons(
+            &self,
+            user_id: Uuid,
+            profile_id: i32,
+        ) -> Result<Vec<AddonEntry>, DomainError> {
             Ok(self
                 .addons
                 .lock()
@@ -415,7 +517,12 @@ mod tests {
             Ok(vec![])
         }
 
-        async fn replace_plugins(&self, _: Uuid, _: i32, plugins: &[PluginEntry]) -> Result<usize, DomainError> {
+        async fn replace_plugins(
+            &self,
+            _: Uuid,
+            _: i32,
+            plugins: &[PluginEntry],
+        ) -> Result<usize, DomainError> {
             Ok(plugins.len())
         }
     }
@@ -429,7 +536,11 @@ mod tests {
         async fn list_profiles(&self, _: Uuid) -> Result<Vec<Profile>, DomainError> {
             Ok(vec![])
         }
-        async fn get_profile(&self, user_id: Uuid, profile_index: i32) -> Result<Option<Profile>, DomainError> {
+        async fn get_profile(
+            &self,
+            user_id: Uuid,
+            profile_index: i32,
+        ) -> Result<Option<Profile>, DomainError> {
             let now = Utc::now();
             Ok(Some(Profile {
                 id: Uuid::new_v4(),
@@ -439,6 +550,8 @@ mod tests {
                 avatar_color_hex: "#1E88E5".into(),
                 avatar_id: None,
                 avatar_url: None,
+                profile_background_id: None,
+                profile_background_url: None,
                 uses_primary_addons: profile_index == 2 && self.profile_2_inherits_addons,
                 uses_primary_plugins: false,
                 pin_enabled: false,
@@ -449,19 +562,43 @@ mod tests {
                 updated_at: now,
             }))
         }
-        async fn upsert_profiles(&self, _: Uuid, _: &[UpsertProfileInput]) -> Result<Vec<Profile>, DomainError> {
+        async fn upsert_profiles(
+            &self,
+            _: Uuid,
+            _: &[UpsertProfileInput],
+        ) -> Result<Vec<Profile>, DomainError> {
             Ok(vec![])
         }
-        async fn delete_profile_and_scoped_data(&self, _: Uuid, _: i32) -> Result<bool, DomainError> {
+        async fn delete_profile_and_scoped_data(
+            &self,
+            _: Uuid,
+            _: i32,
+        ) -> Result<bool, DomainError> {
             Ok(false)
         }
-        async fn set_profile_pin(&self, _: Uuid, _: i32, _: Option<&str>) -> Result<bool, DomainError> {
+        async fn set_profile_pin(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: Option<&str>,
+        ) -> Result<bool, DomainError> {
             Ok(false)
         }
-        async fn set_profile_avatar_url(&self, _: Uuid, _: i32, _: &str) -> Result<bool, DomainError> {
+        async fn set_profile_avatar_url(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: &str,
+        ) -> Result<bool, DomainError> {
             Ok(false)
         }
-        async fn record_pin_failure(&self, _: Uuid, _: i32, _: i32, _: Option<DateTime<Utc>>) -> Result<(), DomainError> {
+        async fn record_pin_failure(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: i32,
+            _: Option<DateTime<Utc>>,
+        ) -> Result<(), DomainError> {
             Ok(())
         }
         async fn reset_pin_failures(&self, _: Uuid, _: i32) -> Result<(), DomainError> {
@@ -566,6 +703,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validates_watched_mutations_before_writing() {
+        let svc = SyncService::new(
+            Arc::new(InMemorySyncRepo::default()),
+            Arc::new(StubProfiles {
+                profile_2_inherits_addons: false,
+            }),
+        );
+        let user = Uuid::new_v4();
+        let mark = WatchedItem {
+            content_id: "tt123".into(),
+            content_type: "movie".into(),
+            title: "Example".into(),
+            season: None,
+            episode: None,
+            watched_at: 123,
+        };
+        for op in [DeltaOperation::Upsert, DeltaOperation::Delete] {
+            assert!(svc
+                .apply_watched_items(user, 0, op, vec![mark.clone()])
+                .await
+                .is_err());
+            assert!(svc
+                .apply_watched_items(user, 1, op, vec![mark.clone(); MAX_SYNC_BATCH_SIZE + 1])
+                .await
+                .is_err());
+            let invalid = WatchedItem {
+                content_id: " ".into(),
+                ..mark.clone()
+            };
+            assert!(svc
+                .apply_watched_items(user, 1, op, vec![invalid])
+                .await
+                .is_err());
+            assert_eq!(
+                svc.apply_watched_items(user, 1, op, vec![mark.clone()])
+                    .await
+                    .unwrap()
+                    .applied,
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_oversized_sync_batches() {
         let user_id = Uuid::new_v4();
         let svc = SyncService::new(
@@ -588,6 +769,8 @@ mod tests {
                 genres: vec![],
                 addon_base_url: None,
                 added_at: 0,
+                status: None,
+                status_updated_at: 0,
             })
             .collect();
 

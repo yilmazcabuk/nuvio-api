@@ -3,7 +3,8 @@ use chrono::{DateTime, Utc};
 use nuvio_application::ports::SyncRepository;
 use nuvio_domain::sync::{
     AddonEntry, DeltaOperation, DeltaPage, LibraryItem, LibraryItemDelta, PluginEntry,
-    ProfileSyncCursor, SyncPushResult, WatchProgressDelta, WatchProgressEntry,
+    ProfileSyncCursor, SyncPushResult, WatchProgressDelta, WatchProgressEntry, WatchedItem,
+    WatchedItemDelta,
 };
 use nuvio_domain::DomainError;
 use sqlx::{FromRow, PgPool};
@@ -404,9 +405,9 @@ impl SyncRepository for PgSyncRepository {
                 INSERT INTO library_items (
                     user_id, profile_id, content_id, content_type, name,
                     poster, poster_shape, background, description, release_info,
-                    imdb_rating, genres, addon_base_url, added_at
+                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
                 ON CONFLICT (user_id, profile_id, content_id)
                 DO UPDATE SET
                     content_type = EXCLUDED.content_type,
@@ -420,6 +421,10 @@ impl SyncRepository for PgSyncRepository {
                     genres = EXCLUDED.genres,
                     addon_base_url = EXCLUDED.addon_base_url,
                     added_at = EXCLUDED.added_at,
+                    status = CASE WHEN EXCLUDED.status IS NOT NULL AND EXCLUDED.status_updated_at >= library_items.status_updated_at
+                                  THEN EXCLUDED.status ELSE library_items.status END,
+                    status_updated_at = CASE WHEN EXCLUDED.status IS NULL THEN library_items.status_updated_at
+                                        ELSE GREATEST(library_items.status_updated_at, EXCLUDED.status_updated_at) END,
                     updated_at = NOW()
                 "#,
             )
@@ -437,6 +442,8 @@ impl SyncRepository for PgSyncRepository {
             .bind(&item.genres)
             .bind(&item.addon_base_url)
             .bind(item.added_at)
+            .bind(&item.status)
+            .bind(item.status_updated_at)
             .execute(&mut *tx)
             .await
             .map_err(map_db_err)?;
@@ -446,26 +453,18 @@ impl SyncRepository for PgSyncRepository {
                 INSERT INTO library_item_events (
                     user_id, profile_id, operation, content_id, content_type, name,
                     poster, poster_shape, background, description, release_info,
-                    imdb_rating, genres, addon_base_url, added_at
+                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at
                 )
-                VALUES ($1, $2, 'upsert', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                SELECT user_id, profile_id, 'upsert', content_id, content_type, name,
+                    poster, poster_shape, background, description, release_info,
+                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at
+                FROM library_items WHERE user_id=$1 AND profile_id=$2 AND content_id=$3
                 RETURNING event_id
                 "#,
             )
             .bind(user_id)
             .bind(profile_id)
             .bind(&item.content_id)
-            .bind(&item.content_type)
-            .bind(&item.name)
-            .bind(&item.poster)
-            .bind(&item.poster_shape)
-            .bind(&item.background)
-            .bind(&item.description)
-            .bind(&item.release_info)
-            .bind(item.imdb_rating)
-            .bind(&item.genres)
-            .bind(&item.addon_base_url)
-            .bind(item.added_at)
             .fetch_one(&mut *tx)
             .await
             .map_err(map_db_err)?;
@@ -527,6 +526,191 @@ impl SyncRepository for PgSyncRepository {
         Ok(Some(event_id))
     }
 
+    async fn apply_watched_items_batch(
+        &self,
+        user_id: Uuid,
+        profile_id: i32,
+        operation: DeltaOperation,
+        items: &[WatchedItem],
+    ) -> Result<SyncPushResult, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        // Serialize writers so a later cursor cannot become visible before an earlier event.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), $2)")
+            .bind(user_id.to_string())
+            .bind(profile_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+        let mut latest_event_id = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MAX(event_id),0) FROM watched_item_events WHERE user_id=$1 AND profile_id=$2"
+        ).bind(user_id).bind(profile_id).fetch_one(&mut *tx).await.map_err(map_db_err)?;
+        let mut applied = 0;
+        for item in items {
+            let statement = match operation {
+                DeltaOperation::Upsert => {
+                    r#"
+                    INSERT INTO watched_items (user_id,profile_id,content_type,content_id,season,episode,title,watched_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                    ON CONFLICT (user_id,profile_id,content_type,content_id,season,episode)
+                    DO UPDATE SET title=EXCLUDED.title, watched_at=EXCLUDED.watched_at
+                    WHERE watched_items.watched_at <= EXCLUDED.watched_at
+                      AND (watched_items.title,watched_items.watched_at) IS DISTINCT FROM (EXCLUDED.title,EXCLUDED.watched_at)
+                "#
+                }
+                DeltaOperation::Delete => {
+                    r#"
+                    DELETE FROM watched_items WHERE user_id=$1 AND profile_id=$2 AND content_type=$3 AND content_id=$4
+                      AND season IS NOT DISTINCT FROM $5 AND episode IS NOT DISTINCT FROM $6
+                "#
+                }
+            };
+            let mut query = sqlx::query(statement)
+                .bind(user_id)
+                .bind(profile_id)
+                .bind(&item.content_type)
+                .bind(&item.content_id)
+                .bind(item.season)
+                .bind(item.episode);
+            if operation == DeltaOperation::Upsert {
+                query = query.bind(&item.title).bind(item.watched_at);
+            }
+            if query
+                .execute(&mut *tx)
+                .await
+                .map_err(map_db_err)?
+                .rows_affected()
+                == 0
+            {
+                continue;
+            }
+            latest_event_id = sqlx::query_scalar::<_, i64>(r#"
+                INSERT INTO watched_item_events (user_id,profile_id,content_type,content_id,season,episode,title,watched_at,operation)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING event_id
+            "#).bind(user_id).bind(profile_id).bind(&item.content_type).bind(&item.content_id)
+                .bind(item.season).bind(item.episode).bind(&item.title).bind(item.watched_at)
+                .bind(operation.as_str()).fetch_one(&mut *tx).await.map_err(map_db_err)?;
+            applied += 1;
+        }
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(SyncPushResult {
+            applied,
+            latest_event_id,
+        })
+    }
+
+    async fn list_watched_snapshot(
+        &self,
+        user_id: Uuid,
+        profile_id: i32,
+    ) -> Result<(Vec<WatchedItem>, i64), DomainError> {
+        #[derive(FromRow)]
+        struct Row {
+            content_id: String,
+            content_type: String,
+            title: String,
+            season: Option<i32>,
+            episode: Option<i32>,
+            watched_at: i64,
+        }
+
+        let cursor = self.latest_watched_event_id(user_id, profile_id).await?;
+        let rows = sqlx::query_as::<_, Row>(
+            r#"
+            SELECT content_id, content_type, title, season, episode, watched_at
+            FROM watched_items
+            WHERE user_id = $1 AND profile_id = $2
+            ORDER BY watched_at DESC
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let items = rows
+            .into_iter()
+            .map(|r| WatchedItem {
+                content_id: r.content_id,
+                content_type: r.content_type,
+                title: r.title,
+                season: r.season,
+                episode: r.episode,
+                watched_at: r.watched_at,
+            })
+            .collect();
+
+        Ok((items, cursor))
+    }
+
+    async fn pull_watched_deltas(
+        &self,
+        user_id: Uuid,
+        profile_id: i32,
+        since_event_id: i64,
+        limit: i64,
+    ) -> Result<DeltaPage<WatchedItemDelta>, DomainError> {
+        #[derive(FromRow)]
+        struct Row {
+            event_id: i64,
+            operation: String,
+            content_id: String,
+            content_type: String,
+            title: String,
+            season: Option<i32>,
+            episode: Option<i32>,
+            watched_at: i64,
+            created_at: DateTime<Utc>,
+        }
+
+        let mut rows = sqlx::query_as::<_, Row>(
+            r#"
+            SELECT event_id, operation, content_id, content_type, title, season, episode, watched_at, created_at
+            FROM watched_item_events
+            WHERE user_id = $1 AND profile_id = $2 AND event_id > $3
+            ORDER BY event_id ASC
+            LIMIT $4
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_id)
+        .bind(since_event_id)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+
+        let mut events = Vec::with_capacity(rows.len());
+        let mut next_cursor = since_event_id;
+        for r in rows {
+            next_cursor = r.event_id;
+            events.push(WatchedItemDelta {
+                event_id: r.event_id,
+                operation: DeltaOperation::parse(&r.operation)?,
+                item: WatchedItem {
+                    content_id: r.content_id,
+                    content_type: r.content_type,
+                    title: r.title,
+                    season: r.season,
+                    episode: r.episode,
+                    watched_at: r.watched_at,
+                },
+                created_at: r.created_at,
+            });
+        }
+
+        Ok(DeltaPage {
+            events,
+            next_cursor,
+            has_more,
+        })
+    }
+
     async fn list_library_snapshot(
         &self,
         user_id: Uuid,
@@ -546,12 +730,14 @@ impl SyncRepository for PgSyncRepository {
             genres: Vec<String>,
             addon_base_url: Option<String>,
             added_at: i64,
+            status: Option<String>,
+            status_updated_at: i64,
         }
 
         let rows = sqlx::query_as::<_, Row>(
             r#"
             SELECT content_id, content_type, name, poster, poster_shape, background,
-                   description, release_info, imdb_rating, genres, addon_base_url, added_at
+                   description, release_info, imdb_rating, genres, addon_base_url, added_at, status, status_updated_at
             FROM library_items
             WHERE user_id = $1 AND profile_id = $2
             ORDER BY added_at DESC
@@ -579,6 +765,8 @@ impl SyncRepository for PgSyncRepository {
                 genres: r.genres,
                 addon_base_url: r.addon_base_url,
                 added_at: r.added_at,
+                status: r.status,
+                status_updated_at: r.status_updated_at,
             })
             .collect();
 
@@ -608,6 +796,8 @@ impl SyncRepository for PgSyncRepository {
             genres: Vec<String>,
             addon_base_url: Option<String>,
             added_at: i64,
+            status: Option<String>,
+            status_updated_at: i64,
             created_at: DateTime<Utc>,
         }
 
@@ -615,7 +805,7 @@ impl SyncRepository for PgSyncRepository {
             r#"
             SELECT event_id, operation, content_id, content_type, name, poster, poster_shape,
                    background, description, release_info, imdb_rating, genres, addon_base_url,
-                   added_at, created_at
+                   added_at, status, status_updated_at, created_at
             FROM library_item_events
             WHERE user_id = $1 AND profile_id = $2 AND event_id > $3
             ORDER BY event_id ASC
@@ -655,6 +845,8 @@ impl SyncRepository for PgSyncRepository {
                     genres: r.genres,
                     addon_base_url: r.addon_base_url,
                     added_at: r.added_at,
+                    status: r.status,
+                    status_updated_at: r.status_updated_at,
                 },
                 created_at: r.created_at,
             });
@@ -843,6 +1035,21 @@ impl PgSyncRepository {
     async fn latest_wp_event_id(&self, user_id: Uuid, profile_id: i32) -> Result<i64, DomainError> {
         sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(event_id), 0) FROM watch_progress_events WHERE user_id = $1 AND profile_id = $2",
+        )
+        .bind(user_id)
+        .bind(profile_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)
+    }
+
+    async fn latest_watched_event_id(
+        &self,
+        user_id: Uuid,
+        profile_id: i32,
+    ) -> Result<i64, DomainError> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MAX(event_id), 0) FROM watched_item_events WHERE user_id = $1 AND profile_id = $2",
         )
         .bind(user_id)
         .bind(profile_id)

@@ -505,6 +505,69 @@ pub struct LibraryItemDto {
     pub name: String,
     pub poster: Option<String>,
     #[serde(default = "default_poster_shape")]
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct WatchedItemDto {
+    pub content_id: String,
+    pub content_type: String,
+    #[serde(default)]
+    pub title: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub watched_at: i64,
+}
+
+impl From<WatchedItemDto> for nuvio_domain::sync::WatchedItem {
+    fn from(d: WatchedItemDto) -> Self {
+        Self {
+            content_id: d.content_id,
+            content_type: d.content_type,
+            title: d.title,
+            season: d.season,
+            episode: d.episode,
+            watched_at: d.watched_at,
+        }
+    }
+}
+
+impl From<nuvio_domain::sync::WatchedItem> for WatchedItemDto {
+    fn from(i: nuvio_domain::sync::WatchedItem) -> Self {
+        Self {
+            content_id: i.content_id,
+            content_type: i.content_type,
+            title: i.title,
+            season: i.season,
+            episode: i.episode,
+            watched_at: i.watched_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PushWatchedRequestDto {
+    pub items: Vec<WatchedItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WatchedDeltaDto {
+    pub event_id: i64,
+    pub operation: &'static str,
+    pub item: WatchedItemDto,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WatchedSnapshotDto {
+    pub items: Vec<WatchedItemDto>,
+    pub cursor: i64,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WatchedDeltaPageDto {
+    pub events: Vec<WatchedDeltaDto>,
+    pub next_cursor: i64,
+    pub has_more: bool,
+}
+
     pub poster_shape: String,
     pub background: Option<String>,
     pub description: Option<String>,
@@ -523,6 +586,9 @@ fn default_poster_shape() -> String {
 
 impl From<LibraryItemDto> for nuvio_domain::sync::LibraryItem {
     fn from(d: LibraryItemDto) -> Self {
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_updated_at: i64,
         Self {
             content_id: d.content_id,
             content_type: d.content_type,
@@ -544,6 +610,8 @@ impl From<nuvio_domain::sync::LibraryItem> for LibraryItemDto {
     fn from(i: nuvio_domain::sync::LibraryItem) -> Self {
         Self {
             content_id: i.content_id,
+            status: d.status,
+            status_updated_at: d.status_updated_at,
             content_type: i.content_type,
             name: i.name,
             poster: i.poster,
@@ -563,6 +631,8 @@ impl From<nuvio_domain::sync::LibraryItem> for LibraryItemDto {
 pub struct PushLibraryRequestDto {
     pub items: Vec<LibraryItemDto>,
 }
+            status: i.status,
+            status_updated_at: i.status_updated_at,
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct LibraryDeltaDto {

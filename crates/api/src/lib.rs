@@ -29,15 +29,16 @@ use crate::dto::{
     PartyLinkProfileRequestDto, PartyMemberDto, PartyPreviewDto, PartyRemoveMemberRequestDto,
     PartySendMessageRequestDto, PartySnapshotDto, PartyUpdateRequestDto, PluginEntryDto,
     PollTvLoginResponseDto, ProfileDto, ProfileSyncCursorDto, PushLibraryRequestDto,
-    PushWatchProgressRequestDto, RefreshRequestDto, ReplaceAddonsRequestDto,
+    PushWatchProgressRequestDto, PushWatchedRequestDto, RefreshRequestDto, ReplaceAddonsRequestDto,
     ReplaceCountResponseDto, ReplacePluginsRequestDto, ResetPinWithPasswordRequestDto,
     SessionInfoDto, SetPinRequestDto, SettingsBlobDto, SignupRequestDto, StartTvLoginRequestDto,
     StartTvLoginResponseDto, SyncOverviewDto, SyncPushResponseDto, TrackerSettingsDto,
     TrackerTokenDto, TrackerTvLoginExchangeRequestDto, UploadedAssetDto, UpsertProfileItemDto,
     UpsertProfilesRequestDto, UpsertTrackerSettingsRequestDto, UpsertTrackerTokenRequestDto,
     UserInfoDto, VerifyPinRequestDto, VerifyPinResponseDto, VoiceParticipantDto,
-    WatchProgressDeltaDto,
-    WatchProgressDeltaPageDto, WatchProgressEntryDto, WatchProgressSnapshotDto,
+    WatchProgressDeltaDto, WatchProgressDeltaPageDto, WatchProgressEntryDto,
+    WatchProgressSnapshotDto, WatchedDeltaDto, WatchedDeltaPageDto, WatchedItemDto,
+    WatchedSnapshotDto,
 };
 use crate::error::ErrorBody;
 use crate::state::AppState;
@@ -98,6 +99,10 @@ impl Modify for SecurityAddon {
         routes::sync::pull_watch_progress_snapshot,
         routes::sync::pull_watch_progress_deltas,
         routes::sync::push_library,
+        routes::sync::push_watched,
+        routes::sync::delete_watched,
+        routes::sync::pull_watched_snapshot,
+        routes::sync::pull_watched_deltas,
         routes::sync::delete_library_item,
         routes::sync::pull_library_snapshot,
         routes::sync::pull_library_deltas,
@@ -167,6 +172,7 @@ impl Modify for SecurityAddon {
         WatchProgressDeltaPageDto,
         LibraryItemDto,
         PushLibraryRequestDto,
+        WatchedItemDto, WatchedDeltaDto, WatchedDeltaPageDto, WatchedSnapshotDto, PushWatchedRequestDto,
         LibraryDeltaDto,
         LibrarySnapshotDto,
         LibraryDeltaPageDto,
@@ -297,6 +303,18 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::trackers::list_tracker_tokens),
         )
         .route(
+        .route(
+            "/v1/sync/profiles/{profile_index}/watched",
+            get(routes::sync::pull_watched_snapshot).put(routes::sync::push_watched),
+        )
+        .route(
+            "/v1/sync/profiles/{profile_index}/watched/delete",
+            post(routes::sync::delete_watched),
+        )
+        .route(
+            "/v1/sync/profiles/{profile_index}/watched/deltas",
+            get(routes::sync::pull_watched_deltas),
+        )
             "/v1/trackers/profiles/{profile_index}/{tracker}/tokens",
             put(routes::trackers::upsert_tracker_token)
                 .delete(routes::trackers::delete_tracker_token),
@@ -538,3 +556,8 @@ mod tests {
         assert_eq!(serde_json::from_slice::<bool>(&bytes).unwrap(), true);
     }
 }
+        let watched = "/v1/sync/profiles/{profile_index}/watched";
+        assert!(json["paths"][watched]["get"].is_object());
+        assert!(json["paths"][watched]["put"].is_object());
+        assert!(json["paths"][format!("{watched}/delete")]["post"].is_object());
+        assert!(json["paths"][format!("{watched}/deltas")]["get"].is_object());

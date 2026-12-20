@@ -244,6 +244,28 @@ pub trait SyncRepository: Send + Sync {
         limit: i64,
     ) -> Result<nuvio_domain::sync::DeltaPage<nuvio_domain::sync::LibraryItemDelta>, DomainError>;
 
+    async fn apply_watched_items_batch(
+        &self,
+        user_id: Uuid,
+        profile_id: i32,
+        operation: nuvio_domain::sync::DeltaOperation,
+        items: &[nuvio_domain::sync::WatchedItem],
+    ) -> Result<nuvio_domain::sync::SyncPushResult, DomainError>;
+
+    async fn list_watched_snapshot(
+        &self,
+        user_id: Uuid,
+        profile_id: i32,
+    ) -> Result<(Vec<nuvio_domain::sync::WatchedItem>, i64), DomainError>;
+
+    async fn pull_watched_deltas(
+        &self,
+        user_id: Uuid,
+        profile_id: i32,
+        since_event_id: i64,
+        limit: i64,
+    ) -> Result<nuvio_domain::sync::DeltaPage<nuvio_domain::sync::WatchedItemDelta>, DomainError>;
+
     async fn list_addons(
         &self,
         user_id: Uuid,

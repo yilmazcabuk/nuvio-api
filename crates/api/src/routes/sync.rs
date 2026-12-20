@@ -5,9 +5,10 @@ use serde::Deserialize;
 
 use crate::dto::{
     AddonEntryDto, LibraryDeltaDto, LibraryDeltaPageDto, LibrarySnapshotDto, PluginEntryDto,
-    PushLibraryRequestDto, PushWatchProgressRequestDto, ReplaceAddonsRequestDto,
-    ReplaceCountResponseDto, ReplacePluginsRequestDto, SyncOverviewDto, SyncPushResponseDto,
-    WatchProgressDeltaDto, WatchProgressDeltaPageDto, WatchProgressSnapshotDto,
+    PushLibraryRequestDto, PushWatchProgressRequestDto, PushWatchedRequestDto,
+    ReplaceAddonsRequestDto, ReplaceCountResponseDto, ReplacePluginsRequestDto, SyncOverviewDto,
+    SyncPushResponseDto, WatchProgressDeltaDto, WatchProgressDeltaPageDto,
+    WatchProgressSnapshotDto, WatchedDeltaDto, WatchedDeltaPageDto, WatchedSnapshotDto,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::extractors::AuthUser;
@@ -151,6 +152,137 @@ pub async fn pull_watch_progress_deltas(
                 event_id: e.event_id,
                 operation: e.operation.as_str(),
                 entry: e.entry.into(),
+                created_at: e.created_at,
+            })
+            .collect(),
+        next_cursor: page.next_cursor,
+        has_more: page.has_more,
+    }))
+}
+
+#[utoipa::path(
+    put,
+    path = "/v1/sync/profiles/{profile_index}/watched",
+    tag = "sync",
+    security(("bearer_auth" = [])),
+    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    request_body = PushWatchedRequestDto,
+    responses(
+        (status = 200, description = "Batch watched items applied", body = SyncPushResponseDto),
+    )
+)]
+pub async fn push_watched(
+    State(state): State<AppState>,
+    AuthUser(identity): AuthUser,
+    Path(profile_index): Path<i32>,
+    Json(req): Json<PushWatchedRequestDto>,
+) -> Result<Json<SyncPushResponseDto>, ApiError> {
+    let items = req.items.into_iter().map(Into::into).collect();
+    let res = state
+        .sync_service
+        .apply_watched_items(
+            identity.user_id,
+            profile_index,
+            nuvio_domain::sync::DeltaOperation::Upsert,
+            items,
+        )
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/sync/profiles/{profile_index}/watched/delete",
+    tag = "sync",
+    security(("bearer_auth" = [])),
+    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    request_body = PushWatchedRequestDto,
+    responses(
+        (status = 200, description = "Batch watched items removed", body = SyncPushResponseDto),
+    )
+)]
+pub async fn delete_watched(
+    State(state): State<AppState>,
+    AuthUser(identity): AuthUser,
+    Path(profile_index): Path<i32>,
+    Json(req): Json<PushWatchedRequestDto>,
+) -> Result<Json<SyncPushResponseDto>, ApiError> {
+    let items = req.items.into_iter().map(Into::into).collect();
+    let res = state
+        .sync_service
+        .apply_watched_items(
+            identity.user_id,
+            profile_index,
+            nuvio_domain::sync::DeltaOperation::Delete,
+            items,
+        )
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/sync/profiles/{profile_index}/watched",
+    tag = "sync",
+    security(("bearer_auth" = [])),
+    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    responses(
+        (status = 200, description = "Full watched snapshot with current cursor", body = WatchedSnapshotDto),
+    )
+)]
+pub async fn pull_watched_snapshot(
+    State(state): State<AppState>,
+    AuthUser(identity): AuthUser,
+    Path(profile_index): Path<i32>,
+) -> Result<Json<WatchedSnapshotDto>, ApiError> {
+    let (items, cursor) = state
+        .sync_service
+        .pull_watched_snapshot(identity.user_id, profile_index)
+        .await?;
+    Ok(Json(WatchedSnapshotDto {
+        items: items.into_iter().map(Into::into).collect(),
+        cursor,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/sync/profiles/{profile_index}/watched/deltas",
+    tag = "sync",
+    security(("bearer_auth" = [])),
+    params(
+        ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
+        ("since_event_id" = i64, Query, description = "Last seen event_id cursor"),
+        ("limit" = Option<i64>, Query, description = "Max events per page (1..=1000)"),
+    ),
+    responses(
+        (status = 200, description = "Incremental watched deltas", body = WatchedDeltaPageDto),
+    )
+)]
+pub async fn pull_watched_deltas(
+    State(state): State<AppState>,
+    AuthUser(identity): AuthUser,
+    Path(profile_index): Path<i32>,
+    Query(query): Query<DeltaQuery>,
+) -> Result<Json<WatchedDeltaPageDto>, ApiError> {
+    let page = state
+        .sync_service
+        .pull_watched_deltas(
+            identity.user_id,
+            profile_index,
+            query.since_event_id,
+            query.limit,
+        )
+        .await?;
+
+    Ok(Json(WatchedDeltaPageDto {
+        events: page
+            .events
+            .into_iter()
+            .map(|e| WatchedDeltaDto {
+                event_id: e.event_id,
+                operation: e.operation.as_str(),
+                item: e.item.into(),
                 created_at: e.created_at,
             })
             .collect(),
