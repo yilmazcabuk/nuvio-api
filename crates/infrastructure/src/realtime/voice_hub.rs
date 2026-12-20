@@ -69,15 +69,15 @@ impl InMemoryVoiceHub {
 }
 
 impl VoiceHub for InMemoryVoiceHub {
-    fn join(&self, party_id: Uuid, participant: VoiceParticipant) {
+    fn join(&self, party_id: Uuid, participant: VoiceParticipant) -> bool {
         {
             let mut rooms = self.participants.write().unwrap();
-            rooms
-                .entry(party_id)
-                .or_default()
-                .insert(participant.member_id, participant);
+            let room = rooms.entry(party_id).or_default();
+            if room.contains_key(&participant.member_id) { return false; }
+            room.insert(participant.member_id, participant);
         }
         self.broadcast_participants(party_id);
+        true
     }
 
     fn leave(&self, party_id: Uuid, member_id: Uuid) {

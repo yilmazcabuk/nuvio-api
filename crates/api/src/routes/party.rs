@@ -124,7 +124,12 @@ pub async fn link_profile(
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
     let snap = state
         .party_service
-        .link_profile(identity.user_id, &req.device_id, req.profile_index, req.member_id)
+        .link_profile(
+            identity.user_id,
+            &req.device_id,
+            req.profile_index,
+            req.member_id,
+        )
         .await?;
     Ok(Json(snap.into()))
 }
@@ -155,11 +160,18 @@ pub async fn preview_party(
 )]
 pub async fn heartbeat(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyDeviceRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
-    let snap = state.party_service.heartbeat(party_id, &req.device_id).await?;
+    state
+        .party_service
+        .authorize_device(party_id, identity.user_id, &req.device_id)
+        .await?;
+    let snap = state
+        .party_service
+        .heartbeat(party_id, &req.device_id)
+        .await?;
     Ok(Json(snap.into()))
 }
 
@@ -174,15 +186,24 @@ pub async fn heartbeat(
 )]
 pub async fn update_party(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyUpdateRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
+    state
+        .party_service
+        .authorize_device(party_id, identity.user_id, &req.device_id)
+        .await?;
     let media = req.media.as_ref().map(|v| v.to_string());
     let playback = req.playback.as_ref().map(|v| v.to_string());
     let snap = state
         .party_service
-        .update(party_id, &req.device_id, media.as_deref(), playback.as_deref())
+        .update(
+            party_id,
+            &req.device_id,
+            media.as_deref(),
+            playback.as_deref(),
+        )
         .await?;
     Ok(Json(snap.into()))
 }
@@ -198,10 +219,14 @@ pub async fn update_party(
 )]
 pub async fn leave_party(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyDeviceRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
+    state
+        .party_service
+        .authorize_device(party_id, identity.user_id, &req.device_id)
+        .await?;
     let snap = state.party_service.leave(party_id, &req.device_id).await?;
     Ok(Json(snap.into()))
 }
@@ -217,10 +242,14 @@ pub async fn leave_party(
 )]
 pub async fn end_party(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyDeviceRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
+    state
+        .party_service
+        .authorize_device(party_id, identity.user_id, &req.device_id)
+        .await?;
     let snap = state.party_service.end(party_id, &req.device_id).await?;
     Ok(Json(snap.into()))
 }
@@ -236,10 +265,14 @@ pub async fn end_party(
 )]
 pub async fn set_host_only(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyHostOnlyRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
+    state
+        .party_service
+        .authorize_device(party_id, identity.user_id, &req.device_id)
+        .await?;
     let snap = state
         .party_service
         .set_host_only(party_id, &req.device_id, req.host_only)
@@ -258,10 +291,14 @@ pub async fn set_host_only(
 )]
 pub async fn remove_member(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyRemoveMemberRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
+    state
+        .party_service
+        .authorize_device(party_id, identity.user_id, &req.device_id)
+        .await?;
     let snap = state
         .party_service
         .remove_member(party_id, &req.device_id, req.member_id)
@@ -280,13 +317,17 @@ pub async fn remove_member(
 )]
 pub async fn send_message(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartySendMessageRequestDto>,
 ) -> Result<Json<PartyChatSendResultDto>, ApiError> {
+    let device = state
+        .party_service
+        .chat_device(party_id, identity.user_id, &req.device_id)
+        .await?;
     let res = state
         .party_service
-        .send_message(party_id, &req.device_id, &req.body, req.client_id.as_deref())
+        .send_message(party_id, &device, &req.body, req.client_id.as_deref())
         .await?;
     Ok(Json(res.into()))
 }
@@ -305,107 +346,115 @@ pub async fn send_message(
 )]
 pub async fn list_messages(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Query(query): Query<ListMessagesQuery>,
 ) -> Result<Json<PartyChatHistoryDto>, ApiError> {
+    let device = state
+        .party_service
+        .chat_device(party_id, identity.user_id, &query.device_id)
+        .await?;
     let history = state
         .party_service
-        .list_messages(party_id, &query.device_id, query.after)
+        .list_messages(party_id, &device, query.after)
         .await?;
     Ok(Json(history.into()))
 }
 
-/// Real-time Watch Party WebSocket channel replacing Supabase Realtime (Elixir).
-/// Protocol:
-/// - Client -> Server:
-///   - `{"type":"broadcast","event":"<name>","payload":{...}}`
-///   - `{"type":"track","payload":{...}}`
-/// - Server -> Client:
-///   - `{"type":"broadcast","event":"<name>","payload":{...}}`
-///   - `{"type":"presence","joins":{...},"leaves":{...}}`
+/// A socket belongs to one active participant. Room lifecycle events come from REST only.
 pub async fn party_ws(
     State(state): State<AppState>,
+    AuthUser(identity): AuthUser,
     Path(party_id): Path<Uuid>,
     Query(query): Query<PartyWsQuery>,
     ws: WebSocketUpgrade,
-) -> Response {
-    ws.on_upgrade(move |socket| handle_party_ws(state, party_id, query.member_id, socket))
+) -> Result<Response, ApiError> {
+    let member_id = query.member_id;
+    let user = identity.user_id;
+    state
+        .party_service
+        .socket_permissions(party_id, user, member_id)
+        .await?;
+    Ok(ws.on_upgrade(move |socket| handle_party_ws(state, party_id, user, member_id, socket)))
 }
 
 async fn handle_party_ws(
     state: AppState,
     party_id: Uuid,
+    user: Uuid,
     member_id: Uuid,
     socket: WebSocket,
 ) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut rx = state.party_hub.subscribe(party_id);
-
-    // Send initial presence snapshot on connect.
-    let initial_presence = state.party_hub.snapshot_presence_json(party_id);
-    let initial_frame = format!(r#"{{"type":"presence","data":{initial_presence}}}"#);
-    if ws_tx.send(Message::Text(initial_frame.into())).await.is_err() {
+    let (mut tx, mut incoming) = socket.split();
+    let mut events = state.party_hub.subscribe(party_id);
+    if state
+        .party_service
+        .socket_permissions(party_id, user, member_id)
+        .await
+        .is_err()
+    {
         return;
     }
+    let presence = state.party_hub.snapshot_presence_json(party_id);
+    let initial = format!(r#"{{"type":"presence","data":{presence}}}"#);
+    if tx.send(Message::Text(initial.into())).await.is_err() {
+        return;
+    }
+    let mut tracked = false;
 
-    let send_task = tokio::spawn(async move {
-        while let Ok(evt) = rx.recv().await {
-            if evt.event == "__presence" {
-                let frame = format!(r#"{{"type":"presence","data":{}}}"#, evt.payload_json);
-                if ws_tx.send(Message::Text(frame.into())).await.is_err() {
-                    break;
+    loop {
+        tokio::select! {
+            next = events.recv() => {
+                let Ok(event) = next else { break };
+                let removed = event.event == "member_left" &&
+                    serde_json::from_str::<serde_json::Value>(&event.payload_json)
+                        .is_ok_and(|data| data["member_id"] == member_id.to_string());
+                let finished = event.event == "ended" || removed;
+                if event.sender_member_id != Some(member_id) {
+                    let text = if event.event == "__presence" {
+                        format!(r#"{{"type":"presence","data":{}}}"#, event.payload_json)
+                    } else {
+                        format!(r#"{{"type":"broadcast","event":"{}","payload":{}}}"#, event.event, event.payload_json)
+                    };
+                    if tx.send(Message::Text(text.into())).await.is_err() { break; }
                 }
-                continue;
+                if finished { break; }
             }
-            // Do not echo client's own broadcasts back (matches Supabase `receiveOwnBroadcasts = false`).
-            if evt.sender_member_id == Some(member_id) {
-                continue;
-            }
-            let frame = format!(
-                r#"{{"type":"broadcast","event":"{}","payload":{}}}"#,
-                evt.event, evt.payload_json
-            );
-            if ws_tx.send(Message::Text(frame.into())).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        let Message::Text(text) = msg else {
-            if matches!(msg, Message::Close(_)) {
-                break;
-            }
-            continue;
-        };
-        let Ok(frame) = serde_json::from_str::<IncomingWsFrame>(&text) else {
-            continue;
-        };
-        match frame.frame_type.as_str() {
-            "broadcast" => {
-                if let (Some(event), Some(payload)) = (frame.event, frame.payload) {
-                    state.party_hub.publish(
-                        party_id,
-                        PartyRealtimeEvent {
-                            event,
-                            payload_json: payload.to_string(),
-                            sender_member_id: Some(member_id),
-                        },
-                    );
-                }
-            }
-            "track" => {
-                if let Some(payload) = frame.payload {
-                    state
-                        .party_hub
-                        .track_presence(party_id, member_id, payload.to_string());
+            next = incoming.next() => {
+                let text = match next {
+                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => continue,
+                };
+                let Ok(frame) = serde_json::from_str::<IncomingWsFrame>(&text) else { continue };
+                let Some(mut payload @ serde_json::Value::Object(_)) = frame.payload else { continue };
+                let Ok((host, can_control, _)) = state.party_service.socket_permissions(party_id, user, member_id).await else { break };
+                payload["member_id"] = serde_json::json!(member_id);
+                match (frame.frame_type.as_str(), frame.event.as_deref()) {
+                    ("track", _) => {
+                        tracked = true;
+                        state.party_hub.track_presence(party_id, member_id, payload.to_string());
+                    }
+                    ("broadcast", Some(event)) => {
+                        let allowed = match event {
+                            "status" | "state_request" => true,
+                            "state" => can_control,
+                            "stream" => host,
+                            _ => false,
+                        };
+                        if allowed {
+                            state.party_hub.publish(party_id, PartyRealtimeEvent {
+                                event: event.to_string(), payload_json: payload.to_string(),
+                                sender_member_id: Some(member_id),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
         }
     }
-
-    state.party_hub.untrack_presence(party_id, member_id);
-    send_task.abort();
+    if tracked {
+        state.party_hub.untrack_presence(party_id, member_id);
+    }
 }

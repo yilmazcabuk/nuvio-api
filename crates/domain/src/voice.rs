@@ -23,7 +23,7 @@ impl VoiceParticipant {
             } else {
                 name
             },
-            muted: false,
+            muted: true,
             deafened: false,
             speaking: false,
         })

@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use nuvio_domain::voice::{
-    validate_audio_frame, VoicePacket, VoiceParticipant, VoiceStateUpdate,
-};
+use nuvio_domain::voice::{validate_audio_frame, VoicePacket, VoiceParticipant, VoiceStateUpdate};
 use nuvio_domain::DomainError;
 use uuid::Uuid;
 
@@ -25,7 +23,9 @@ impl VoiceService {
         display_name: String,
     ) -> Result<Vec<VoiceParticipant>, DomainError> {
         let participant = VoiceParticipant::new(member_id, display_name)?;
-        self.hub.join(party_id, participant);
+        if !self.hub.join(party_id, participant) {
+            return Err(DomainError::Conflict("voice session already active".into()));
+        }
         Ok(self.hub.list_participants(party_id))
     }
 
@@ -60,15 +60,16 @@ impl VoiceService {
     ) -> Result<(), DomainError> {
         validate_audio_frame(&frame)?;
         // Drop audio silently if the sender is muted or deafened.
-        if let Some(p) = self
+        let Some(p) = self
             .hub
             .list_participants(party_id)
             .into_iter()
             .find(|p| p.member_id == sender_member_id)
-        {
-            if p.muted || p.deafened {
-                return Ok(());
-            }
+        else {
+            return Ok(());
+        };
+        if p.muted || p.deafened {
+            return Ok(());
         }
         self.hub.publish(
             party_id,

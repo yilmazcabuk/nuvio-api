@@ -8,13 +8,13 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::dto::VoiceParticipantDto;
+use crate::error::ApiError;
+use crate::extractors::AuthUser;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
 pub struct VoiceWsQuery {
     pub member_id: Uuid,
-    #[serde(default)]
-    pub display_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,7 +36,8 @@ enum IncomingVoiceFrame {
     get,
     path = "/v1/party/{party_id}/voice/participants",
     tag = "voice",
-    params(("party_id" = Uuid, Path, description = "Watch party UUID")),
+    security(("bearer_auth" = [])),
+    params(("party_id" = Uuid, Path, description = "Watch party UUID"), ("member_id" = Uuid, Query, description = "Active seat")),
     responses(
         (status = 200, description = "Active voice chat participants", body = [VoiceParticipantDto]),
     )
@@ -44,14 +45,20 @@ enum IncomingVoiceFrame {
 pub async fn list_participants(
     State(state): State<AppState>,
     Path(party_id): Path<Uuid>,
-) -> Json<Vec<VoiceParticipantDto>> {
+    AuthUser(identity): AuthUser,
+    Query(query): Query<VoiceWsQuery>,
+) -> Result<Json<Vec<VoiceParticipantDto>>, ApiError> {
+    state
+        .party_service
+        .socket_permissions(party_id, identity.user_id, query.member_id)
+        .await?;
     let list = state
         .voice_service
         .list_participants(party_id)
         .into_iter()
         .map(Into::into)
         .collect();
-    Json(list)
+    Ok(Json(list))
 }
 
 /// Full-duplex Voice Chat WebSocket for a Watch Party room.
@@ -70,24 +77,37 @@ pub async fn voice_ws(
     State(state): State<AppState>,
     Path(party_id): Path<Uuid>,
     Query(query): Query<VoiceWsQuery>,
+    AuthUser(identity): AuthUser,
     ws: WebSocketUpgrade,
-) -> Response {
-    ws.on_upgrade(move |socket| {
-        handle_voice_ws(state, party_id, query.member_id, query.display_name, socket)
-    })
+) -> Result<Response, ApiError> {
+    let member = query.member_id;
+    state
+        .party_service
+        .socket_permissions(party_id, identity.user_id, member)
+        .await?;
+    Ok(ws.max_message_size(16384).on_upgrade(move |socket| {
+        handle_voice_ws(state, party_id, member, identity.user_id, socket)
+    }))
 }
 
 async fn handle_voice_ws(
     state: AppState,
     party_id: Uuid,
     member_id: Uuid,
-    display_name: String,
+    user_id: Uuid,
     socket: WebSocket,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = state.voice_hub.subscribe(party_id);
 
-    // Register participant & send initial roster snapshot.
+    let mut changes = state.party_hub.subscribe(party_id);
+    let Ok((_, _, display_name)) = state
+        .party_service
+        .socket_permissions(party_id, user_id, member_id)
+        .await
+    else {
+        return;
+    };
     if state
         .voice_service
         .join(party_id, member_id, display_name)
@@ -97,7 +117,7 @@ async fn handle_voice_ws(
     }
 
     let voice_hub_for_tx = state.voice_hub.clone();
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         while let Ok(packet) = rx.recv().await {
             match packet {
                 VoicePacket::Audio {
@@ -129,7 +149,11 @@ async fn handle_voice_ws(
                     } else if sender_member_id == Some(member_id) {
                         continue;
                     }
-                    if ws_tx.send(Message::Text(payload_json.into())).await.is_err() {
+                    if ws_tx
+                        .send(Message::Text(payload_json.into()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -137,7 +161,16 @@ async fn handle_voice_ws(
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let msg = tokio::select! {
+            _ = &mut send_task => break,
+            change = changes.recv() => {
+                let Ok(change) = change else { break };
+                if change.event == "ended" || (change.event == "member_left" && serde_json::from_str::<serde_json::Value>(&change.payload_json).is_ok_and(|v| v["member_id"] == member_id.to_string())) { break; }
+                continue;
+            }
+            value = ws_rx.next() => match value { Some(Ok(msg)) => msg, _ => break },
+        };
         match msg {
             Message::Binary(bytes) => {
                 let _ = state

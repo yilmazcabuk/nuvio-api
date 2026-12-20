@@ -367,12 +367,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/party", post(routes::party::create_party))
         .route("/v1/party/join", post(routes::party::join_party))
         .route("/v1/party/link-profile", post(routes::party::link_profile))
-        .route("/v1/party/preview/{code}", get(routes::party::preview_party))
+        .route(
+            "/v1/party/preview/{code}",
+            get(routes::party::preview_party),
+        )
         .route("/v1/party/{party_id}", put(routes::party::update_party))
-        .route("/v1/party/{party_id}/heartbeat", post(routes::party::heartbeat))
-        .route("/v1/party/{party_id}/leave", post(routes::party::leave_party))
+        .route(
+            "/v1/party/{party_id}/heartbeat",
+            post(routes::party::heartbeat),
+        )
+        .route(
+            "/v1/party/{party_id}/leave",
+            post(routes::party::leave_party),
+        )
         .route("/v1/party/{party_id}/end", post(routes::party::end_party))
-        .route("/v1/party/{party_id}/host-only", put(routes::party::set_host_only))
+        .route(
+            "/v1/party/{party_id}/host-only",
+            put(routes::party::set_host_only),
+        )
         .route(
             "/v1/party/{party_id}/members/remove",
             post(routes::party::remove_member),
@@ -547,6 +559,11 @@ mod tests {
         assert!(json["paths"]["/v1/auth/login"].is_object());
         assert!(json["paths"]["/v1/profiles"].is_object());
         assert!(json["paths"]["/v1/sync/overview"].is_object());
+        let watched = "/v1/sync/profiles/{profile_index}/watched";
+        assert!(json["paths"][watched]["get"].is_object());
+        assert!(json["paths"][watched]["put"].is_object());
+        assert!(json["paths"][format!("{watched}/delete")]["post"].is_object());
+        assert!(json["paths"][format!("{watched}/deltas")]["get"].is_object());
         assert!(json["paths"]["/v1/trackers/tv-login/exchange"].is_object());
         assert!(json["paths"]["/v1/party"].is_object());
         assert!(json["paths"]["/v1/party/{party_id}/messages"].is_object());
@@ -586,8 +603,3 @@ mod tests {
         assert_eq!(serde_json::from_slice::<bool>(&bytes).unwrap(), true);
     }
 }
-        let watched = "/v1/sync/profiles/{profile_index}/watched";
-        assert!(json["paths"][watched]["get"].is_object());
-        assert!(json["paths"][watched]["put"].is_object());
-        assert!(json["paths"][format!("{watched}/delete")]["post"].is_object());
-        assert!(json["paths"][format!("{watched}/deltas")]["get"].is_object());

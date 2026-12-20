@@ -30,6 +30,39 @@ impl PartyService {
         }
     }
 
+    pub async fn chat_device(
+        &self,
+        party: Uuid,
+        user: Uuid,
+        device: &str,
+    ) -> Result<String, DomainError> {
+        self.repo.chat_device(party, user, device.trim()).await
+    }
+
+    pub async fn authorize_device(
+        &self,
+        party: Uuid,
+        user: Uuid,
+        device: &str,
+    ) -> Result<(), DomainError> {
+        if !self.repo.owns_device(party, user, device.trim()).await? {
+            return Err(DomainError::Forbidden("not a party device".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn socket_permissions(
+        &self,
+        party: Uuid,
+        user: Uuid,
+        member: Uuid,
+    ) -> Result<(bool, bool, String), DomainError> {
+        self.repo
+            .socket_permissions(party, user, member)
+            .await?
+            .ok_or_else(|| DomainError::Forbidden("inactive party member".into()))
+    }
+
     pub fn enabled(&self) -> bool {
         true
     }
@@ -70,7 +103,10 @@ impl PartyService {
     ) -> Result<PartySnapshot, DomainError> {
         let code = PartyCode::parse(code)?;
         let identity = identity.validate()?;
-        let snapshot = self.repo.join_party(code.as_str(), user_id, &identity).await?;
+        let snapshot = self
+            .repo
+            .join_party(code.as_str(), user_id, &identity)
+            .await?;
 
         if let (Some(party), Some(member_id)) = (&snapshot.party, snapshot.member_id) {
             if let Some(member) = snapshot.members.iter().find(|m| m.id == member_id) {
@@ -139,7 +175,10 @@ impl PartyService {
                     party_id,
                     PartyRealtimeEvent {
                         event: "media".into(),
-                        payload_json: media.to_string(),
+                        payload_json: format!(
+                            r#"{{"media":{media},"playback":{}}}"#,
+                            playback_json.unwrap_or("null")
+                        ),
                         sender_member_id: snapshot.member_id,
                     },
                 );
@@ -170,7 +209,12 @@ impl PartyService {
                 party_id,
                 PartyRealtimeEvent {
                     event: "member_left".into(),
-                    payload_json: format!(r#"{{"member_id":"{member_id}"}}"#),
+                    payload_json: match snapshot.party.as_ref().and_then(|p| p.host_member_id) {
+                        Some(host) => {
+                            format!(r#"{{"member_id":"{member_id}","host_member_id":"{host}"}}"#)
+                        }
+                        None => format!(r#"{{"member_id":"{member_id}"}}"#),
+                    },
                     sender_member_id: Some(member_id),
                 },
             );
@@ -178,11 +222,7 @@ impl PartyService {
         Ok(snapshot)
     }
 
-    pub async fn end(
-        &self,
-        party_id: Uuid,
-        device_id: &str,
-    ) -> Result<PartySnapshot, DomainError> {
+    pub async fn end(&self, party_id: Uuid, device_id: &str) -> Result<PartySnapshot, DomainError> {
         let snapshot = self.repo.end_party(party_id, device_id.trim()).await?;
         if snapshot.error.is_none() {
             self.publisher.publish(
@@ -236,7 +276,7 @@ impl PartyService {
                 PartyRealtimeEvent {
                     event: "member_left".into(),
                     payload_json: format!(
-                        r#"{{"member_id":"{target_member_id}","removed":true}}"#
+                        r#"{{"member_id":"{target_member_id}","reason":"removed"}}"#
                     ),
                     sender_member_id: snapshot.member_id,
                 },
@@ -379,6 +419,20 @@ mod tests {
 
     #[async_trait]
     impl PartyRepository for StubPartyRepo {
+        async fn chat_device(&self, _: Uuid, _: Uuid, device: &str) -> Result<String, DomainError> {
+            Ok(device.into())
+        }
+        async fn owns_device(&self, _: Uuid, _: Uuid, _: &str) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn socket_permissions(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<Option<(bool, bool, String)>, DomainError> {
+            Ok(Some((true, true, "Host".into())))
+        }
         async fn create_party(
             &self,
             code: &str,
@@ -414,10 +468,22 @@ mod tests {
                 ok: Some(true),
             })
         }
-        async fn join_party(&self, code: &str, user_id: Uuid, identity: &PartyIdentity) -> Result<PartySnapshot, DomainError> {
-            self.create_party(code, user_id, identity, "{}", None, 6).await
+        async fn join_party(
+            &self,
+            code: &str,
+            user_id: Uuid,
+            identity: &PartyIdentity,
+        ) -> Result<PartySnapshot, DomainError> {
+            self.create_party(code, user_id, identity, "{}", None, 6)
+                .await
         }
-        async fn link_profile(&self, _: Uuid, _: &str, _: i32, _: Option<Uuid>) -> Result<PartySnapshot, DomainError> {
+        async fn link_profile(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: i32,
+            _: Option<Uuid>,
+        ) -> Result<PartySnapshot, DomainError> {
             unimplemented!()
         }
         async fn preview_party(&self, _: &str) -> Result<PartyPreview, DomainError> {
@@ -426,7 +492,13 @@ mod tests {
         async fn heartbeat(&self, _: Uuid, _: &str) -> Result<PartySnapshot, DomainError> {
             unimplemented!()
         }
-        async fn update_party(&self, _: Uuid, _: &str, media: Option<&str>, playback: Option<&str>) -> Result<PartySnapshot, DomainError> {
+        async fn update_party(
+            &self,
+            _: Uuid,
+            _: &str,
+            media: Option<&str>,
+            playback: Option<&str>,
+        ) -> Result<PartySnapshot, DomainError> {
             Ok(PartySnapshot {
                 party: None,
                 members: vec![],
@@ -449,7 +521,12 @@ mod tests {
                 ok: Some(true),
             })
         }
-        async fn set_host_only(&self, _: Uuid, _: &str, _: bool) -> Result<PartySnapshot, DomainError> {
+        async fn set_host_only(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: bool,
+        ) -> Result<PartySnapshot, DomainError> {
             Ok(PartySnapshot {
                 party: None,
                 members: vec![],
@@ -459,10 +536,22 @@ mod tests {
                 ok: Some(true),
             })
         }
-        async fn remove_member(&self, _: Uuid, _: &str, _: Uuid) -> Result<PartySnapshot, DomainError> {
+        async fn remove_member(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Uuid,
+        ) -> Result<PartySnapshot, DomainError> {
             unimplemented!()
         }
-        async fn send_message(&self, _: Uuid, _: &str, body: &str, client_id: Option<&str>, sent_at_ms: i64) -> Result<PartyChatSendResult, DomainError> {
+        async fn send_message(
+            &self,
+            _: Uuid,
+            _: &str,
+            body: &str,
+            client_id: Option<&str>,
+            sent_at_ms: i64,
+        ) -> Result<PartyChatSendResult, DomainError> {
             Ok(PartyChatSendResult {
                 message: Some(PartyChatMessage {
                     id: 1,
@@ -478,7 +567,13 @@ mod tests {
                 error: None,
             })
         }
-        async fn list_messages(&self, _: Uuid, _: &str, _: Option<i64>, _: i64) -> Result<PartyChatHistory, DomainError> {
+        async fn list_messages(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Option<i64>,
+            _: i64,
+        ) -> Result<PartyChatHistory, DomainError> {
             Ok(PartyChatHistory {
                 messages: vec![],
                 error: None,
@@ -492,7 +587,10 @@ mod tests {
         let member_id = Uuid::new_v4();
         let publisher = Arc::new(RecordingPublisher::default());
         let svc = PartyService::new(
-            Arc::new(StubPartyRepo { party_id, member_id }),
+            Arc::new(StubPartyRepo {
+                party_id,
+                member_id,
+            }),
             publisher.clone(),
             Arc::new(StubTokens),
         );

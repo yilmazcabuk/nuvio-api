@@ -384,6 +384,12 @@ pub trait MaintenanceRepository: Send + Sync {
 /// Outbound persistence port for Watch Party rooms, members, and chat messages.
 #[async_trait]
 pub trait PartyRepository: Send + Sync {
+    async fn chat_device(&self, party: Uuid, user: Uuid, device: &str) -> Result<String, DomainError>;
+    async fn owns_device(&self, party: Uuid, user: Uuid, device: &str) -> Result<bool, DomainError>;
+    /// Active membership and the current playback permissions for this socket.
+    async fn socket_permissions(&self, party: Uuid, user: Uuid, member: Uuid)
+        -> Result<Option<(bool, bool, String)>, DomainError>;
+
     #[allow(clippy::too_many_arguments)]
     async fn create_party(
         &self,
@@ -480,7 +486,7 @@ pub trait PartyRealtimePublisher: Send + Sync {
 
 /// Outbound real-time port for Watch Party voice chat rooms (audio relay + WebRTC signaling).
 pub trait VoiceHub: Send + Sync {
-    fn join(&self, party_id: Uuid, participant: nuvio_domain::voice::VoiceParticipant);
+    fn join(&self, party_id: Uuid, participant: nuvio_domain::voice::VoiceParticipant) -> bool;
     fn leave(&self, party_id: Uuid, member_id: Uuid);
     fn update_state(
         &self,
