@@ -101,7 +101,7 @@ async fn handle_voice_ws(
     let mut rx = state.voice_hub.subscribe(party_id);
 
     let mut changes = state.party_hub.subscribe(party_id);
-    let Ok((_, _, display_name)) = state
+    let Ok(permissions) = state
         .party_service
         .socket_permissions(party_id, user_id, member_id)
         .await
@@ -110,7 +110,7 @@ async fn handle_voice_ws(
     };
     if state
         .voice_service
-        .join(party_id, member_id, display_name)
+        .join(party_id, member_id, permissions.display_name)
         .is_err()
     {
         return;

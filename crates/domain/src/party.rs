@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::profile::ProfileIndex;
 use crate::DomainError;
 
 pub const DEFAULT_MAX_PARTY_MEMBERS: i32 = 6;
@@ -40,7 +41,9 @@ impl ChatMessageBody {
         let trimmed = raw.trim();
         let len = trimmed.chars().count();
         if len == 0 {
-            return Err(DomainError::Validation("message body cannot be empty".into()));
+            return Err(DomainError::Validation(
+                "message body cannot be empty".into(),
+            ));
         }
         if len > MAX_CHAT_MESSAGE_LEN {
             return Err(DomainError::Validation(format!(
@@ -77,13 +80,31 @@ impl PartyIdentity {
             .take(MAX_DISPLAY_NAME_LEN)
             .collect();
         if let Some(idx) = self.profile_index {
-            if !(1..=6).contains(&idx) {
-                return Err(DomainError::Validation(
-                    "profile_index must be between 1 and 6".into(),
-                ));
-            }
+            ProfileIndex::parse(idx)?;
         }
         Ok(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SocketPermissions {
+    pub is_host: bool,
+    pub host_only: bool,
+    pub display_name: String,
+}
+
+impl SocketPermissions {
+    pub fn can_control(&self) -> bool {
+        self.is_host || !self.host_only
+    }
+
+    pub fn can_broadcast(&self, event: &str) -> bool {
+        match event {
+            "status" | "state_request" => true,
+            "state" => self.can_control(),
+            "stream" => self.is_host,
+            _ => false,
+        }
     }
 }
 
@@ -167,6 +188,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_authorized_playback_events_can_be_broadcast() {
+        let mut member = SocketPermissions {
+            is_host: false,
+            host_only: true,
+            display_name: "Alice".into(),
+        };
+        assert!(member.can_broadcast("status"));
+        assert!(member.can_broadcast("state_request"));
+        assert!(!member.can_broadcast("state"));
+        assert!(!member.can_broadcast("stream"));
+        member.host_only = false;
+        assert!(member.can_broadcast("state"));
+        assert!(!member.can_broadcast("stream"));
+        member.host_only = true;
+        member.is_host = true;
+        assert!(member.can_broadcast("state"));
+        assert!(member.can_broadcast("stream"));
+        for event in [
+            "chat",
+            "ended",
+            "member_left",
+            "media",
+            "__presence",
+            "unknown",
+        ] {
+            assert!(!member.can_broadcast(event));
+        }
+    }
+
+    #[test]
     fn normalizes_party_code() {
         assert_eq!(PartyCode::parse(" ab-12c ").unwrap().as_str(), "AB12C");
         assert!(PartyCode::parse("ab").is_err());
@@ -175,7 +226,10 @@ mod tests {
 
     #[test]
     fn validates_chat_message_body() {
-        assert_eq!(ChatMessageBody::parse("  hello  ").unwrap().as_str(), "hello");
+        assert_eq!(
+            ChatMessageBody::parse("  hello  ").unwrap().as_str(),
+            "hello"
+        );
         assert!(ChatMessageBody::parse("   ").is_err());
         let too_long = "a".repeat(MAX_CHAT_MESSAGE_LEN + 1);
         assert!(ChatMessageBody::parse(&too_long).is_err());

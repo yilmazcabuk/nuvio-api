@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use nuvio_application::ports::PartyRepository;
 use nuvio_domain::party::{
     PartyChatHistory, PartyChatMessage, PartyChatSendResult, PartyIdentity, PartyMember,
-    PartyPreview, PartyRoom, PartySnapshot,
+    PartyPreview, PartyRoom, PartySnapshot, SocketPermissions,
 };
 use nuvio_domain::DomainError;
 use sqlx::{FromRow, PgPool};
@@ -166,12 +166,23 @@ impl PartyRepository for PgPartyRepository {
         party: Uuid,
         user: Uuid,
         member: Uuid,
-    ) -> Result<Option<(bool, bool, String)>, DomainError> {
-        sqlx::query_as(
-            "SELECT m.is_host, m.is_host OR NOT p.host_only, m.display_name FROM watch_party_members m
+    ) -> Result<Option<SocketPermissions>, DomainError> {
+        sqlx::query_as::<_, (bool, bool, String)>(
+            "SELECT m.is_host, p.host_only, m.display_name FROM watch_party_members m
              JOIN watch_parties p ON p.id=m.party_id
              WHERE m.party_id=$1 AND m.user_id=$2 AND m.id=$3 AND m.status='active' AND p.status='active'"
-        ).bind(party).bind(user).bind(member).fetch_optional(&self.pool).await.map_err(map_db_err)
+        )
+        .bind(party)
+        .bind(user)
+        .bind(member)
+        .fetch_optional(&self.pool)
+        .await
+        .map(|row| row.map(|(is_host, host_only, display_name)| SocketPermissions {
+            is_host,
+            host_only,
+            display_name,
+        }))
+        .map_err(map_db_err)
     }
 
     async fn create_party(

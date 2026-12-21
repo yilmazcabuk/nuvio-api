@@ -3,8 +3,10 @@ use std::sync::Arc;
 use chrono::Utc;
 use nuvio_domain::party::{
     ChatMessageBody, PartyChatHistory, PartyChatSendResult, PartyCode, PartyIdentity, PartyPreview,
-    PartyRealtimeEvent, PartySnapshot, DEFAULT_MAX_PARTY_MEMBERS, MAX_CHAT_HISTORY_LIMIT,
+    PartyRealtimeEvent, PartySnapshot, SocketPermissions, DEFAULT_MAX_PARTY_MEMBERS,
+    MAX_CHAT_HISTORY_LIMIT,
 };
+use nuvio_domain::profile::ProfileIndex;
 use nuvio_domain::DomainError;
 use uuid::Uuid;
 
@@ -30,25 +32,17 @@ impl PartyService {
         }
     }
 
-    pub async fn chat_device(
+    async fn authorize_device<'a>(
         &self,
-        party: Uuid,
-        user: Uuid,
-        device: &str,
-    ) -> Result<String, DomainError> {
-        self.repo.chat_device(party, user, device.trim()).await
-    }
-
-    pub async fn authorize_device(
-        &self,
-        party: Uuid,
-        user: Uuid,
-        device: &str,
-    ) -> Result<(), DomainError> {
-        if !self.repo.owns_device(party, user, device.trim()).await? {
+        party_id: Uuid,
+        user_id: Uuid,
+        device_id: &'a str,
+    ) -> Result<&'a str, DomainError> {
+        let device_id = device_id.trim();
+        if !self.repo.owns_device(party_id, user_id, device_id).await? {
             return Err(DomainError::Forbidden("not a party device".into()));
         }
-        Ok(())
+        Ok(device_id)
     }
 
     pub async fn socket_permissions(
@@ -56,7 +50,7 @@ impl PartyService {
         party: Uuid,
         user: Uuid,
         member: Uuid,
-    ) -> Result<(bool, bool, String), DomainError> {
+    ) -> Result<SocketPermissions, DomainError> {
         self.repo
             .socket_permissions(party, user, member)
             .await?
@@ -134,11 +128,7 @@ impl PartyService {
         profile_index: i32,
         member_id: Option<Uuid>,
     ) -> Result<PartySnapshot, DomainError> {
-        if !(1..=6).contains(&profile_index) {
-            return Err(DomainError::Validation(
-                "profile_index must be between 1 and 6".into(),
-            ));
-        }
+        ProfileIndex::parse(profile_index)?;
         self.repo
             .link_profile(user_id, device_id.trim(), profile_index, member_id)
             .await
@@ -152,21 +142,25 @@ impl PartyService {
     pub async fn heartbeat(
         &self,
         party_id: Uuid,
+        user_id: Uuid,
         device_id: &str,
     ) -> Result<PartySnapshot, DomainError> {
-        self.repo.heartbeat(party_id, device_id.trim()).await
+        let device_id = self.authorize_device(party_id, user_id, device_id).await?;
+        self.repo.heartbeat(party_id, device_id).await
     }
 
     pub async fn update(
         &self,
         party_id: Uuid,
+        user_id: Uuid,
         device_id: &str,
         media_json: Option<&str>,
         playback_json: Option<&str>,
     ) -> Result<PartySnapshot, DomainError> {
+        let device_id = self.authorize_device(party_id, user_id, device_id).await?;
         let snapshot = self
             .repo
-            .update_party(party_id, device_id.trim(), media_json, playback_json)
+            .update_party(party_id, device_id, media_json, playback_json)
             .await?;
 
         if snapshot.error.is_none() {
@@ -201,9 +195,11 @@ impl PartyService {
     pub async fn leave(
         &self,
         party_id: Uuid,
+        user_id: Uuid,
         device_id: &str,
     ) -> Result<PartySnapshot, DomainError> {
-        let snapshot = self.repo.leave_party(party_id, device_id.trim()).await?;
+        let device_id = self.authorize_device(party_id, user_id, device_id).await?;
+        let snapshot = self.repo.leave_party(party_id, device_id).await?;
         if let Some(member_id) = snapshot.member_id {
             self.publisher.publish(
                 party_id,
@@ -222,8 +218,14 @@ impl PartyService {
         Ok(snapshot)
     }
 
-    pub async fn end(&self, party_id: Uuid, device_id: &str) -> Result<PartySnapshot, DomainError> {
-        let snapshot = self.repo.end_party(party_id, device_id.trim()).await?;
+    pub async fn end(
+        &self,
+        party_id: Uuid,
+        user_id: Uuid,
+        device_id: &str,
+    ) -> Result<PartySnapshot, DomainError> {
+        let device_id = self.authorize_device(party_id, user_id, device_id).await?;
+        let snapshot = self.repo.end_party(party_id, device_id).await?;
         if snapshot.error.is_none() {
             self.publisher.publish(
                 party_id,
@@ -240,12 +242,14 @@ impl PartyService {
     pub async fn set_host_only(
         &self,
         party_id: Uuid,
+        user_id: Uuid,
         device_id: &str,
         host_only: bool,
     ) -> Result<PartySnapshot, DomainError> {
+        let device_id = self.authorize_device(party_id, user_id, device_id).await?;
         let snapshot = self
             .repo
-            .set_host_only(party_id, device_id.trim(), host_only)
+            .set_host_only(party_id, device_id, host_only)
             .await?;
         if snapshot.error.is_none() {
             self.publisher.publish(
@@ -263,12 +267,14 @@ impl PartyService {
     pub async fn remove_member(
         &self,
         party_id: Uuid,
+        user_id: Uuid,
         device_id: &str,
         target_member_id: Uuid,
     ) -> Result<PartySnapshot, DomainError> {
+        let device_id = self.authorize_device(party_id, user_id, device_id).await?;
         let snapshot = self
             .repo
-            .remove_member(party_id, device_id.trim(), target_member_id)
+            .remove_member(party_id, device_id, target_member_id)
             .await?;
         if snapshot.error.is_none() {
             self.publisher.publish(
@@ -288,17 +294,22 @@ impl PartyService {
     pub async fn send_message(
         &self,
         party_id: Uuid,
+        user_id: Uuid,
         device_id: &str,
         raw_body: &str,
         client_id: Option<&str>,
     ) -> Result<PartyChatSendResult, DomainError> {
+        let device_id = self
+            .repo
+            .chat_device(party_id, user_id, device_id.trim())
+            .await?;
         let body = ChatMessageBody::parse(raw_body)?;
         let sent_at_ms = self.server_clock_ms();
         let result = self
             .repo
             .send_message(
                 party_id,
-                device_id.trim(),
+                &device_id,
                 body.as_str(),
                 client_id.map(str::trim).filter(|s| !s.is_empty()),
                 sent_at_ms,
@@ -340,11 +351,16 @@ impl PartyService {
     pub async fn list_messages(
         &self,
         party_id: Uuid,
+        user_id: Uuid,
         device_id: &str,
         after_id: Option<i64>,
     ) -> Result<PartyChatHistory, DomainError> {
+        let device_id = self
+            .repo
+            .chat_device(party_id, user_id, device_id.trim())
+            .await?;
         self.repo
-            .list_messages(party_id, device_id.trim(), after_id, MAX_CHAT_HISTORY_LIMIT)
+            .list_messages(party_id, &device_id, after_id, MAX_CHAT_HISTORY_LIMIT)
             .await
     }
 }
@@ -420,18 +436,30 @@ mod tests {
     #[async_trait]
     impl PartyRepository for StubPartyRepo {
         async fn chat_device(&self, _: Uuid, _: Uuid, device: &str) -> Result<String, DomainError> {
-            Ok(device.into())
+            match device {
+                "companion" | "dev-1" => Ok("dev-1".into()),
+                _ => Err(DomainError::Forbidden("not a participant".into())),
+            }
         }
-        async fn owns_device(&self, _: Uuid, _: Uuid, _: &str) -> Result<bool, DomainError> {
-            Ok(true)
+        async fn owns_device(
+            &self,
+            party: Uuid,
+            _: Uuid,
+            device: &str,
+        ) -> Result<bool, DomainError> {
+            Ok(party == self.party_id && device == "dev-1")
         }
         async fn socket_permissions(
             &self,
             _: Uuid,
             _: Uuid,
             _: Uuid,
-        ) -> Result<Option<(bool, bool, String)>, DomainError> {
-            Ok(Some((true, true, "Host".into())))
+        ) -> Result<Option<SocketPermissions>, DomainError> {
+            Ok(Some(SocketPermissions {
+                is_host: true,
+                host_only: true,
+                display_name: "Host".into(),
+            }))
         }
         async fn create_party(
             &self,
@@ -547,11 +575,12 @@ mod tests {
         async fn send_message(
             &self,
             _: Uuid,
-            _: &str,
+            device: &str,
             body: &str,
             client_id: Option<&str>,
             sent_at_ms: i64,
         ) -> Result<PartyChatSendResult, DomainError> {
+            assert_eq!(device, "dev-1");
             Ok(PartyChatSendResult {
                 message: Some(PartyChatMessage {
                     id: 1,
@@ -570,15 +599,53 @@ mod tests {
         async fn list_messages(
             &self,
             _: Uuid,
-            _: &str,
+            device: &str,
             _: Option<i64>,
             _: i64,
         ) -> Result<PartyChatHistory, DomainError> {
+            assert_eq!(device, "dev-1");
             Ok(PartyChatHistory {
                 messages: vec![],
                 error: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn unauthorized_devices_cannot_mutate_a_room_or_read_chat() {
+        let party = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let publisher = Arc::new(RecordingPublisher::default());
+        let svc = PartyService::new(
+            Arc::new(StubPartyRepo {
+                party_id: party,
+                member_id: Uuid::new_v4(),
+            }),
+            publisher.clone(),
+            Arc::new(StubTokens),
+        );
+
+        for result in [
+            svc.heartbeat(party, user, "companion").await,
+            svc.update(party, user, "companion", Some("{}"), None).await,
+            svc.leave(party, user, "companion").await,
+            svc.end(party, user, "companion").await,
+            svc.set_host_only(party, user, "companion", false).await,
+            svc.remove_member(party, user, "companion", Uuid::new_v4())
+                .await,
+        ] {
+            assert!(matches!(result, Err(DomainError::Forbidden(_))));
+        }
+        assert!(matches!(
+            svc.send_message(party, user, "unknown", "hello", None)
+                .await,
+            Err(DomainError::Forbidden(_))
+        ));
+        assert!(matches!(
+            svc.list_messages(party, user, "unknown", None).await,
+            Err(DomainError::Forbidden(_))
+        ));
+        assert!(publisher.events.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -595,9 +662,10 @@ mod tests {
             Arc::new(StubTokens),
         );
 
+        let user_id = Uuid::new_v4();
         let created = svc
             .create(
-                Uuid::new_v4(),
+                user_id,
                 PartyIdentity {
                     device_id: "dev-1".into(),
                     display_name: "Alice".into(),
@@ -612,14 +680,25 @@ mod tests {
             .unwrap();
         assert_eq!(created.party.unwrap().code, "WXYZ98");
 
-        svc.update(party_id, "dev-1", Some("{}"), Some(r#"{"seq":1}"#))
+        svc.update(
+            party_id,
+            user_id,
+            " dev-1 ",
+            Some("{}"),
+            Some(r#"{"seq":1}"#),
+        )
+        .await
+        .unwrap();
+        svc.set_host_only(party_id, user_id, "dev-1", true)
             .await
             .unwrap();
-        svc.set_host_only(party_id, "dev-1", true).await.unwrap();
-        svc.send_message(party_id, "dev-1", "hi!", Some("c1"))
+        svc.list_messages(party_id, user_id, " companion ", None)
             .await
             .unwrap();
-        svc.end(party_id, "dev-1").await.unwrap();
+        svc.send_message(party_id, user_id, " companion ", "hi!", Some("c1"))
+            .await
+            .unwrap();
+        svc.end(party_id, user_id, "dev-1").await.unwrap();
 
         let events: Vec<String> = publisher
             .events

@@ -164,13 +164,9 @@ pub async fn heartbeat(
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyDeviceRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
-    state
-        .party_service
-        .authorize_device(party_id, identity.user_id, &req.device_id)
-        .await?;
     let snap = state
         .party_service
-        .heartbeat(party_id, &req.device_id)
+        .heartbeat(party_id, identity.user_id, &req.device_id)
         .await?;
     Ok(Json(snap.into()))
 }
@@ -190,16 +186,13 @@ pub async fn update_party(
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyUpdateRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
-    state
-        .party_service
-        .authorize_device(party_id, identity.user_id, &req.device_id)
-        .await?;
     let media = req.media.as_ref().map(|v| v.to_string());
     let playback = req.playback.as_ref().map(|v| v.to_string());
     let snap = state
         .party_service
         .update(
             party_id,
+            identity.user_id,
             &req.device_id,
             media.as_deref(),
             playback.as_deref(),
@@ -223,11 +216,10 @@ pub async fn leave_party(
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyDeviceRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
-    state
+    let snap = state
         .party_service
-        .authorize_device(party_id, identity.user_id, &req.device_id)
+        .leave(party_id, identity.user_id, &req.device_id)
         .await?;
-    let snap = state.party_service.leave(party_id, &req.device_id).await?;
     Ok(Json(snap.into()))
 }
 
@@ -246,11 +238,10 @@ pub async fn end_party(
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyDeviceRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
-    state
+    let snap = state
         .party_service
-        .authorize_device(party_id, identity.user_id, &req.device_id)
+        .end(party_id, identity.user_id, &req.device_id)
         .await?;
-    let snap = state.party_service.end(party_id, &req.device_id).await?;
     Ok(Json(snap.into()))
 }
 
@@ -269,13 +260,9 @@ pub async fn set_host_only(
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyHostOnlyRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
-    state
-        .party_service
-        .authorize_device(party_id, identity.user_id, &req.device_id)
-        .await?;
     let snap = state
         .party_service
-        .set_host_only(party_id, &req.device_id, req.host_only)
+        .set_host_only(party_id, identity.user_id, &req.device_id, req.host_only)
         .await?;
     Ok(Json(snap.into()))
 }
@@ -295,13 +282,9 @@ pub async fn remove_member(
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartyRemoveMemberRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
-    state
-        .party_service
-        .authorize_device(party_id, identity.user_id, &req.device_id)
-        .await?;
     let snap = state
         .party_service
-        .remove_member(party_id, &req.device_id, req.member_id)
+        .remove_member(party_id, identity.user_id, &req.device_id, req.member_id)
         .await?;
     Ok(Json(snap.into()))
 }
@@ -321,13 +304,15 @@ pub async fn send_message(
     Path(party_id): Path<Uuid>,
     Json(req): Json<PartySendMessageRequestDto>,
 ) -> Result<Json<PartyChatSendResultDto>, ApiError> {
-    let device = state
-        .party_service
-        .chat_device(party_id, identity.user_id, &req.device_id)
-        .await?;
     let res = state
         .party_service
-        .send_message(party_id, &device, &req.body, req.client_id.as_deref())
+        .send_message(
+            party_id,
+            identity.user_id,
+            &req.device_id,
+            &req.body,
+            req.client_id.as_deref(),
+        )
         .await?;
     Ok(Json(res.into()))
 }
@@ -350,13 +335,9 @@ pub async fn list_messages(
     Path(party_id): Path<Uuid>,
     Query(query): Query<ListMessagesQuery>,
 ) -> Result<Json<PartyChatHistoryDto>, ApiError> {
-    let device = state
-        .party_service
-        .chat_device(party_id, identity.user_id, &query.device_id)
-        .await?;
     let history = state
         .party_service
-        .list_messages(party_id, &device, query.after)
+        .list_messages(party_id, identity.user_id, &query.device_id, query.after)
         .await?;
     Ok(Json(history.into()))
 }
@@ -428,7 +409,7 @@ async fn handle_party_ws(
                 };
                 let Ok(frame) = serde_json::from_str::<IncomingWsFrame>(&text) else { continue };
                 let Some(mut payload @ serde_json::Value::Object(_)) = frame.payload else { continue };
-                let Ok((host, can_control, _)) = state.party_service.socket_permissions(party_id, user, member_id).await else { break };
+                let Ok(permissions) = state.party_service.socket_permissions(party_id, user, member_id).await else { break };
                 payload["member_id"] = serde_json::json!(member_id);
                 match (frame.frame_type.as_str(), frame.event.as_deref()) {
                     ("track", _) => {
@@ -436,13 +417,7 @@ async fn handle_party_ws(
                         state.party_hub.track_presence(party_id, member_id, payload.to_string());
                     }
                     ("broadcast", Some(event)) => {
-                        let allowed = match event {
-                            "status" | "state_request" => true,
-                            "state" => can_control,
-                            "stream" => host,
-                            _ => false,
-                        };
-                        if allowed {
+                        if permissions.can_broadcast(event) {
                             state.party_hub.publish(party_id, PartyRealtimeEvent {
                                 event: event.to_string(), payload_json: payload.to_string(),
                                 sender_member_id: Some(member_id),

@@ -387,8 +387,12 @@ pub trait PartyRepository: Send + Sync {
     async fn chat_device(&self, party: Uuid, user: Uuid, device: &str) -> Result<String, DomainError>;
     async fn owns_device(&self, party: Uuid, user: Uuid, device: &str) -> Result<bool, DomainError>;
     /// Active membership and the current playback permissions for this socket.
-    async fn socket_permissions(&self, party: Uuid, user: Uuid, member: Uuid)
-        -> Result<Option<(bool, bool, String)>, DomainError>;
+    async fn socket_permissions(
+        &self,
+        party: Uuid,
+        user: Uuid,
+        member: Uuid,
+    ) -> Result<Option<nuvio_domain::party::SocketPermissions>, DomainError>;
 
     #[allow(clippy::too_many_arguments)]
     async fn create_party(
