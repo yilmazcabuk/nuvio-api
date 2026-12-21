@@ -58,11 +58,7 @@ impl ObjectStorage for LocalFsStorage {
         let bytes = match tokio::fs::read(&path).await {
             Ok(b) => b,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(DomainError::Internal(format!(
-                    "storage read failed: {err}"
-                )))
-            }
+            Err(err) => return Err(DomainError::Internal(format!("storage read failed: {err}"))),
         };
 
         let content_type = guess_content_type(key.as_str()).to_string();
@@ -116,12 +112,18 @@ mod tests {
 
     #[tokio::test]
     async fn put_get_and_delete_local_object() {
-        let temp_dir = std::env::temp_dir().join(format!("nuvio-storage-test-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("nuvio-storage-test-{}", uuid::Uuid::new_v4()));
         let storage = LocalFsStorage::new(temp_dir.clone());
         let key = ObjectKey::parse("users/test/profile-1.png").unwrap();
 
         let etag = storage
-            .put_object(StorageBucket::Avatars, &key, b"fake-png-bytes".to_vec(), "image/png")
+            .put_object(
+                StorageBucket::Avatars,
+                &key,
+                b"fake-png-bytes".to_vec(),
+                "image/png",
+            )
             .await
             .unwrap();
         assert!(etag.starts_with('"') && etag.ends_with('"'));
@@ -135,7 +137,10 @@ mod tests {
         assert_eq!(fetched.content_type, "image/png");
         assert_eq!(fetched.etag, etag);
 
-        storage.delete_object(StorageBucket::Avatars, &key).await.unwrap();
+        storage
+            .delete_object(StorageBucket::Avatars, &key)
+            .await
+            .unwrap();
         assert!(storage
             .get_object(StorageBucket::Avatars, &key)
             .await

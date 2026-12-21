@@ -125,7 +125,10 @@ impl AuthRepository for PgAuthRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn create_refresh_session(&self, session: &NewRefreshSession) -> Result<Uuid, DomainError> {
+    async fn create_refresh_session(
+        &self,
+        session: &NewRefreshSession,
+    ) -> Result<Uuid, DomainError> {
         sqlx::query_scalar::<_, Uuid>(
             r#"
             INSERT INTO refresh_sessions (
@@ -199,7 +202,9 @@ impl AuthRepository for PgAuthRepository {
             .await
             .map_err(map_db_err)?;
             tx.commit().await.map_err(map_db_err)?;
-            return Err(DomainError::Unauthorized("refresh token reuse detected".into()));
+            return Err(DomainError::Unauthorized(
+                "refresh token reuse detected".into(),
+            ));
         }
 
         if existing.expires_at <= Utc::now() {
@@ -374,11 +379,7 @@ impl AuthRepository for PgAuthRepository {
         })
     }
 
-    async fn approve_tv_login_session(
-        &self,
-        code: &str,
-        user_id: Uuid,
-    ) -> Result<(), DomainError> {
+    async fn approve_tv_login_session(&self, code: &str, user_id: Uuid) -> Result<(), DomainError> {
         let result = sqlx::query(
             r#"
             UPDATE tv_login_sessions

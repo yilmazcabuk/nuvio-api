@@ -153,11 +153,15 @@ impl TrackerService {
                 .repo
                 .delete_expired_tracker_tv_session(code, user_id)
                 .await;
-            return Err(DomainError::Validation("tracker tv login session expired".into()));
+            return Err(DomainError::Validation(
+                "tracker tv login session expired".into(),
+            ));
         }
 
         if session.status != "pending" {
-            return Err(DomainError::Conflict("tracker tv login session already used".into()));
+            return Err(DomainError::Conflict(
+                "tracker tv login session already used".into(),
+            ));
         }
 
         let updated = self
@@ -175,7 +179,9 @@ impl TrackerService {
             .await?;
 
         if !updated {
-            return Err(DomainError::Conflict("tracker tv login session already used".into()));
+            return Err(DomainError::Conflict(
+                "tracker tv login session already used".into(),
+            ));
         }
         Ok(())
     }
@@ -212,8 +218,15 @@ impl TrackerService {
 
 fn validate_platform(raw: &str) -> Result<String, DomainError> {
     let p = raw.trim().to_ascii_lowercase();
-    if p.is_empty() || p.len() > 32 || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err(DomainError::Validation("invalid platform identifier".into()));
+    if p.is_empty()
+        || p.len() > 32
+        || !p
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(DomainError::Validation(
+            "invalid platform identifier".into(),
+        ));
     }
     Ok(p)
 }
@@ -233,29 +246,63 @@ mod tests {
 
     #[async_trait]
     impl TrackerAndSettingsRepository for FakeTrackerRepo {
-        async fn list_tracker_tokens(&self, _: Uuid, _: i32) -> Result<Vec<TrackerTokenRecord>, DomainError> {
+        async fn list_tracker_tokens(
+            &self,
+            _: Uuid,
+            _: i32,
+        ) -> Result<Vec<TrackerTokenRecord>, DomainError> {
             Ok(vec![])
         }
-        async fn upsert_tracker_token(&self, _: Uuid, _: i32, _: &UpsertTrackerTokenInput) -> Result<(), DomainError> {
+        async fn upsert_tracker_token(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: &UpsertTrackerTokenInput,
+        ) -> Result<(), DomainError> {
             Ok(())
         }
-        async fn delete_tracker_token(&self, _: Uuid, _: i32, _: TrackerKind) -> Result<(), DomainError> {
+        async fn delete_tracker_token(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: TrackerKind,
+        ) -> Result<(), DomainError> {
             Ok(())
         }
-        async fn list_tracker_settings(&self, _: Uuid, _: i32) -> Result<Vec<TrackerSettings>, DomainError> {
+        async fn list_tracker_settings(
+            &self,
+            _: Uuid,
+            _: i32,
+        ) -> Result<Vec<TrackerSettings>, DomainError> {
             Ok(vec![])
         }
-        async fn upsert_tracker_settings(&self, _: Uuid, _: i32, _: TrackerKind, _: &[String], _: &[String], _: bool) -> Result<(), DomainError> {
+        async fn upsert_tracker_settings(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: TrackerKind,
+            _: &[String],
+            _: &[String],
+            _: bool,
+        ) -> Result<(), DomainError> {
             Ok(())
         }
-        async fn find_tracker_tv_session(&self, code: &str, tracker: TrackerKind) -> Result<Option<TrackerTvLoginSession>, DomainError> {
+        async fn find_tracker_tv_session(
+            &self,
+            code: &str,
+            tracker: TrackerKind,
+        ) -> Result<Option<TrackerTvLoginSession>, DomainError> {
             let guard = self.session.lock().unwrap();
             Ok(guard
                 .as_ref()
                 .filter(|s| s.code == code && s.tracker == tracker)
                 .cloned())
         }
-        async fn delete_expired_tracker_tv_session(&self, _: &str, _: Uuid) -> Result<(), DomainError> {
+        async fn delete_expired_tracker_tv_session(
+            &self,
+            _: &str,
+            _: Uuid,
+        ) -> Result<(), DomainError> {
             *self.session.lock().unwrap() = None;
             Ok(())
         }
@@ -279,10 +326,21 @@ mod tests {
             }
             Ok(false)
         }
-        async fn get_settings_blob(&self, _: Uuid, _: i32, _: &str) -> Result<Option<String>, DomainError> {
+        async fn get_settings_blob(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: &str,
+        ) -> Result<Option<String>, DomainError> {
             Ok(None)
         }
-        async fn upsert_settings_blob(&self, _: Uuid, _: i32, _: &str, _: &str) -> Result<(), DomainError> {
+        async fn upsert_settings_blob(
+            &self,
+            _: Uuid,
+            _: i32,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
             Ok(())
         }
     }

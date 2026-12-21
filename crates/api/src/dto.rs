@@ -995,7 +995,10 @@ pub struct PartyPreviewDto {
 impl From<nuvio_domain::party::PartyPreview> for PartyPreviewDto {
     fn from(p: nuvio_domain::party::PartyPreview) -> Self {
         Self {
-            media: p.media_json.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+            media: p
+                .media_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
             host: p.host.map(Into::into),
             members: p.members,
             max_members: p.max_members,

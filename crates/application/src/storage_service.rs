@@ -66,7 +66,10 @@ impl StorageService {
             .set_profile_avatar_url(user_id, idx.value(), &url)
             .await?;
         if !updated {
-            let _ = self.storage.delete_object(StorageBucket::Avatars, &key).await;
+            let _ = self
+                .storage
+                .delete_object(StorageBucket::Avatars, &key)
+                .await;
             return Err(DomainError::NotFound("profile not found".into()));
         }
 

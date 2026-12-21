@@ -37,7 +37,10 @@ pub trait AuthRepository: Send + Sync {
 
     async fn delete_user(&self, user_id: Uuid) -> Result<bool, DomainError>;
 
-    async fn create_refresh_session(&self, session: &NewRefreshSession) -> Result<Uuid, DomainError>;
+    async fn create_refresh_session(
+        &self,
+        session: &NewRefreshSession,
+    ) -> Result<Uuid, DomainError>;
 
     async fn rotate_refresh_session(
         &self,
@@ -64,11 +67,7 @@ pub trait AuthRepository: Send + Sync {
         device_nonce: &str,
     ) -> Result<TvLoginStatus, DomainError>;
 
-    async fn approve_tv_login_session(
-        &self,
-        code: &str,
-        user_id: Uuid,
-    ) -> Result<(), DomainError>;
+    async fn approve_tv_login_session(&self, code: &str, user_id: Uuid) -> Result<(), DomainError>;
 
     async fn consume_tv_login_session(
         &self,
@@ -382,14 +381,22 @@ pub trait TrackerAndSettingsRepository: Send + Sync {
 /// Outbound port for periodic background housekeeping.
 #[async_trait]
 pub trait MaintenanceRepository: Send + Sync {
-    async fn run_cleanup_cycle(&self) -> Result<nuvio_domain::tracker::MaintenanceReport, DomainError>;
+    async fn run_cleanup_cycle(
+        &self,
+    ) -> Result<nuvio_domain::tracker::MaintenanceReport, DomainError>;
 }
 
 /// Outbound persistence port for Watch Party rooms, members, and chat messages.
 #[async_trait]
 pub trait PartyRepository: Send + Sync {
-    async fn chat_device(&self, party: Uuid, user: Uuid, device: &str) -> Result<String, DomainError>;
-    async fn owns_device(&self, party: Uuid, user: Uuid, device: &str) -> Result<bool, DomainError>;
+    async fn chat_device(
+        &self,
+        party: Uuid,
+        user: Uuid,
+        device: &str,
+    ) -> Result<String, DomainError>;
+    async fn owns_device(&self, party: Uuid, user: Uuid, device: &str)
+        -> Result<bool, DomainError>;
     /// Active membership and the current playback permissions for this socket.
     async fn socket_permissions(
         &self,
