@@ -1,7 +1,7 @@
 //! WebSocket wire formats. The services and hubs exchange typed events.
 use std::collections::HashMap;
 
-use axum::extract::ws::Message;
+use axum::extract::ws::{close_code, CloseFrame, Message};
 use nuvio_domain::party::PartyEvent;
 use nuvio_domain::voice::VoicePacket;
 use serde::Serialize;
@@ -23,6 +23,13 @@ fn text(data: impl Serialize) -> serde_json::Result<Message> {
 
 fn broadcast(event: &str, payload: impl Serialize) -> serde_json::Result<Message> {
     text(Frame::Broadcast { event, payload })
+}
+
+pub fn session_closed() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: close_code::NORMAL,
+        reason: "Party session ended".into(),
+    }))
 }
 
 pub fn initial_presence(states: HashMap<Uuid, String>) -> serde_json::Result<Message> {

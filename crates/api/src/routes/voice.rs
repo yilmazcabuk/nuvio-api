@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::dto::VoiceParticipantDto;
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
-use crate::realtime::voice_frame;
+use crate::realtime::{session_closed, voice_frame};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -103,7 +103,7 @@ async fn handle_voice_ws(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = state.voice_service.subscribe(party_id);
 
-    let mut changes = state.party_service.subscribe(party_id);
+    let changes = state.party_service.subscribe(party_id);
     let Ok(permissions) = state
         .party_service
         .socket_permissions(party_id, user_id, member_id)
@@ -135,56 +135,56 @@ async fn handle_voice_ws(
             }
         }
     };
-    tokio::pin!(send_packets);
-
-    loop {
-        let msg = tokio::select! {
-            _ = &mut send_packets => break,
-            change = changes.next() => {
-                let Some(change) = change else { break };
-                if change.payload.closes_session(member_id) { break; }
-                continue;
-            }
-            value = ws_rx.next() => match value { Some(Ok(msg)) => msg, _ => break },
-        };
-        match msg {
-            Message::Binary(bytes) => {
-                let _ = state.voice_service.relay_audio(party_id, member_id, &bytes);
-            }
-            Message::Text(text) => {
-                let Ok(frame) = serde_json::from_str::<IncomingVoiceFrame>(&text) else {
-                    continue;
-                };
-                match frame {
-                    IncomingVoiceFrame::State {
-                        muted,
-                        deafened,
-                        speaking,
-                    } => {
-                        state.voice_service.update_state(
-                            party_id,
-                            member_id,
-                            VoiceStateUpdate {
-                                muted,
-                                deafened,
-                                speaking,
-                            },
-                        );
-                    }
-                    IncomingVoiceFrame::Signal { to, payload } => {
-                        state.voice_service.relay_signal(
-                            party_id,
-                            member_id,
-                            to,
-                            payload.to_string(),
-                        );
+    let receive_frames = async {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                Message::Binary(bytes) => {
+                    let _ = state.voice_service.relay_audio(party_id, member_id, &bytes);
+                }
+                Message::Text(text) => {
+                    let Ok(frame) = serde_json::from_str::<IncomingVoiceFrame>(&text) else {
+                        continue;
+                    };
+                    match frame {
+                        IncomingVoiceFrame::State {
+                            muted,
+                            deafened,
+                            speaking,
+                        } => {
+                            state.voice_service.update_state(
+                                party_id,
+                                member_id,
+                                VoiceStateUpdate {
+                                    muted,
+                                    deafened,
+                                    speaking,
+                                },
+                            );
+                        }
+                        IncomingVoiceFrame::Signal { to, payload } => {
+                            state.voice_service.relay_signal(
+                                party_id,
+                                member_id,
+                                to,
+                                payload.to_string(),
+                            );
+                        }
                     }
                 }
+                Message::Close(_) => break,
+                _ => {}
             }
-            Message::Close(_) => break,
-            _ => {}
         }
-    }
-
+    };
+    let session_ended =
+        changes.any(|change| std::future::ready(change.payload.closes_session(member_id)));
+    let ended = tokio::select! {
+        _ = send_packets => false,
+        _ = receive_frames => false,
+        ended = session_ended => ended,
+    };
     state.voice_service.leave(party_id, member_id);
+    if ended {
+        let _ = ws_tx.send(session_closed()).await;
+    }
 }

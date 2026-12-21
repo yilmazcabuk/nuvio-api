@@ -14,7 +14,7 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::extractors::AuthUser;
-use crate::realtime::{initial_presence, party_frame};
+use crate::realtime::{initial_presence, party_frame, session_closed};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -391,7 +391,10 @@ async fn handle_party_ws(
                     let Ok(message) = party_frame(&event.payload) else { break };
                     if tx.send(message).await.is_err() { break; }
                 }
-                if event.payload.closes_session(member_id) { break; }
+                if event.payload.closes_session(member_id) {
+                    let _ = tx.send(session_closed()).await;
+                    break;
+                }
             }
             next = incoming.next() => {
                 let text = match next {
