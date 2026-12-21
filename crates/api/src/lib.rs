@@ -1,4 +1,3 @@
-pub mod config;
 pub mod dto;
 pub mod error;
 pub mod extractors;
@@ -276,7 +275,10 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/profiles/{profile_index}/pin/reset",
             post(routes::profiles::reset_pin_with_password),
         )
-        .route("/v1/backgrounds/catalog", get(routes::profiles::list_backgrounds))
+        .route(
+            "/v1/backgrounds/catalog",
+            get(routes::profiles::list_backgrounds),
+        )
         .route(
             "/v1/avatars/catalog",
             get(routes::profiles::list_avatar_catalog),
@@ -433,170 +435,4 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use http_body_util::BodyExt;
-    use nuvio_application::{
-        AuthPolicy, AuthService, DiscoveryService, HealthService, PartyService, ProfileService,
-        StorageService, SyncService, TrackerService, VoiceService,
-    };
-    use nuvio_infrastructure::{
-        connect_pool_lazy, Argon2PasswordHasher, DbConfig, InMemoryPartyHub, InMemoryVoiceHub,
-        JwtTokenService, LocalFsStorage, PgAuthRepository, PgPartyRepository, PgProfileRepository,
-        PgSyncRepository, PgTrackerRepository,
-    };
-    use tower::ServiceExt;
-
-    use super::*;
-
-    fn test_app() -> Router {
-        let pool = connect_pool_lazy(&DbConfig {
-            url: "postgres://nuvio:nuvio@127.0.0.1:5432/nuvio".into(),
-            max_connections: 2,
-        })
-        .unwrap();
-        let auth_repo = Arc::new(PgAuthRepository::new(pool.clone()));
-        let profile_repo = Arc::new(PgProfileRepository::new(pool.clone()));
-        let sync_repo = Arc::new(PgSyncRepository::new(pool.clone()));
-        let tracker_repo = Arc::new(PgTrackerRepository::new(pool.clone()));
-        let party_repo = Arc::new(PgPartyRepository::new(pool));
-        let hasher = Arc::new(Argon2PasswordHasher);
-        let tokens = Arc::new(JwtTokenService::new(
-            "test-secret-that-is-definitely-longer-than-32-chars",
-            "https://nuvio.example.com".into(),
-            900,
-        ));
-        let storage = Arc::new(LocalFsStorage::new(PathBuf::from("./data/test-storage")));
-
-        let state = AppState {
-            auth_service: AuthService::new(
-                auth_repo.clone(),
-                hasher.clone(),
-                tokens.clone(),
-                AuthPolicy {
-                    signup_enabled: true,
-                    refresh_token_ttl_days: 30,
-                    tv_login_ttl_minutes: 2,
-                },
-            ),
-            profile_service: ProfileService::new(profile_repo.clone(), auth_repo.clone(), hasher),
-            storage_service: StorageService::new(
-                storage,
-                profile_repo.clone(),
-                "https://nuvio.example.com".into(),
-            ),
-            sync_service: SyncService::new(sync_repo, profile_repo),
-            tracker_service: TrackerService::new(tracker_repo),
-            party_service: PartyService::new(
-                party_repo,
-                Arc::new(InMemoryPartyHub::new()),
-                tokens.clone(),
-            ),
-            voice_service: VoiceService::new(Arc::new(InMemoryVoiceHub::new())),
-            health_service: HealthService::new(auth_repo),
-            discovery_service: DiscoveryService::new("https://nuvio.example.com".into(), true),
-            token_service: tokens,
-        };
-        build_router(state)
-    }
-
-    #[tokio::test]
-    async fn discovery_sets_security_headers_and_advertises_watch_party() {
-        let app = test_app();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/.well-known/nuvio")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get("x-content-type-options").unwrap(),
-            "nosniff"
-        );
-        assert_eq!(response.headers().get("x-frame-options").unwrap(), "DENY");
-        assert!(response.headers().get("x-request-id").is_some());
-
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["version"], 2);
-        assert_eq!(json["api_version"], "v1");
-        assert_eq!(json["capabilities"]["watch_party"], true);
-        assert_eq!(json["capabilities"]["voice_chat"], true);
-    }
-
-    #[tokio::test]
-    async fn openapi_spec_includes_all_domains() {
-        let app = test_app();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/openapi.json")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["info"]["title"], "Nuvio API");
-        assert!(json["paths"]["/v1/auth/login"].is_object());
-        assert!(json["paths"]["/v1/profiles"].is_object());
-        assert!(json["paths"]["/v1/sync/overview"].is_object());
-        let watched = "/v1/sync/profiles/{profile_index}/watched";
-        assert!(json["paths"][watched]["get"].is_object());
-        assert!(json["paths"][watched]["put"].is_object());
-        assert!(json["paths"][format!("{watched}/delete")]["post"].is_object());
-        assert!(json["paths"][format!("{watched}/deltas")]["get"].is_object());
-        assert!(json["paths"]["/v1/trackers/tv-login/exchange"].is_object());
-        assert!(json["paths"]["/v1/party"].is_object());
-        assert!(json["paths"]["/v1/party/{party_id}/messages"].is_object());
-        assert!(json["paths"]["/v1/party/{party_id}/voice/participants"].is_object());
-    }
-
-    #[tokio::test]
-    async fn protected_route_requires_bearer_token() {
-        let app = test_app();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/sync/overview")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn party_enabled_and_clock_endpoints_work() {
-        let app = test_app();
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/party/enabled")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(serde_json::from_slice::<bool>(&bytes).unwrap(), true);
-    }
 }

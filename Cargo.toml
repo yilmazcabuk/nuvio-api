@@ -5,6 +5,7 @@ members = [
     "crates/application",
     "crates/infrastructure",
     "crates/api",
+    "crates/server",
 ]
 
 [workspace.package]
@@ -17,7 +18,7 @@ argon2 = "0.5"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = "0.4"
 dotenvy = "0.15"
 futures-core = "0.3"
 futures-util = "0.3"
@@ -35,4 +36,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-scalar = { version = "0.3", features = ["axum"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["v4"] }

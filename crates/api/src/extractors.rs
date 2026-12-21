@@ -30,7 +30,7 @@ impl FromRequestParts<AppState> for AuthUser {
             .filter(|t| !t.is_empty())
             .ok_or_else(|| DomainError::Unauthorized("invalid Authorization header".into()))?;
 
-        let identity = state.token_service.verify_access_token(token)?;
+        let identity = state.auth_service.verify_access_token(token)?;
         Ok(Self(identity))
     }
 }

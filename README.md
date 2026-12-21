@@ -4,16 +4,22 @@ High-performance, single-binary rewrite of `nuvio-backend` built with **Rust + A
 
 ## Architecture
 
-```text
-crates/domain           Pure entities, value objects, DomainError (zero HTTP/DB/OpenAPI/serde)
-     ▲
-crates/application      Use cases (Auth, Profiles, Storage, Sync, Trackers, Maintenance) + outbound ports
-     ▲
-┌────┴──────────────────────┐
-crates/infrastructure       crates/api
-(sqlx Postgres repos,       (thin Axum handlers, utoipa OpenAPI DTOs,
- Argon2id, JWT, LocalFS)     security headers, request-id, composition root in main.rs)
-```
+| Crate | Responsibility |
+| --- | --- |
+| `crates/domain` | Entities, value objects, validation, playback permissions and room events |
+| `crates/application` | Use cases, access checks and outbound interfaces for repositories, storage, authentication and real-time streams |
+| `crates/infrastructure` | PostgreSQL, Argon2id, JWT, local files and in-memory broadcast channels |
+| `crates/api` (`nuvio-http`) | Axum routes, OpenAPI, request extraction, HTTP responses and WebSocket frames |
+| `crates/server` (`nuvio-api`) | Configuration, dependency wiring, migrations, maintenance and server lifetime |
+
+The HTTP and infrastructure crates depend independently on the application and domain.
+Only the server brings both adapters together. Its `compose` function builds the same
+router for production and HTTP tests. Requests share the services through one `Arc`.
+
+Party and voice streams carry typed events. The HTTP layer encodes them for clients.
+The in-memory hubs share one event across subscribers and release the channel when the
+last listener disconnects. A lagging socket disconnects because it may have missed
+a membership change.
 
 ## Quick Start (Self-Hosted Docker Compose)
 
@@ -31,6 +37,11 @@ docker compose up -d --build
 ## Local Development
 
 ```sh
-cargo test --workspace
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run --bin nuvio-api
 ```
+
+Run `cargo test -p nuvio-http --locked` to test the HTTP adapter without building
+the PostgreSQL adapter. The workspace tests use a lazy connection pool and run
+without a live PostgreSQL instance.

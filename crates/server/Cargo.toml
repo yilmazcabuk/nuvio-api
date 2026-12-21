@@ -1,0 +1,21 @@
+[package]
+name = "nuvio-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+dotenvy.workspace = true
+nuvio-application = { path = "../application" }
+nuvio-http = { path = "../api" }
+nuvio-infrastructure = { path = "../infrastructure" }
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+serde_json.workspace = true
+tower.workspace = true

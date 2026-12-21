@@ -1,33 +1,21 @@
 [package]
-name = "nuvio-api"
+name = "nuvio-http"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "nuvio-api"
-path = "src/main.rs"
-
-# Presentation / Delivery layer + Composition Root (main.rs).
-# Routes and DTOs depend only on nuvio-domain and nuvio-application.
+# HTTP and WebSocket delivery. Only the server wires infrastructure adapters.
 [dependencies]
 axum.workspace = true
-chrono.workspace = true
-dotenvy.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 futures-util.workspace = true
 nuvio-application = { path = "../application" }
 nuvio-domain = { path = "../domain" }
-nuvio-infrastructure = { path = "../infrastructure" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
-tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 utoipa.workspace = true
 utoipa-scalar.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
-http-body-util = "0.1"
+uuid = { workspace = true, features = ["serde"] }

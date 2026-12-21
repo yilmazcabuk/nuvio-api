@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use nuvio_domain::auth::{
-    ActiveSession, AuthTokens, DeviceMetadata, Email, NewRefreshSession, PlainPassword,
-    TvLoginChallenge, TvLoginStatus, User, UserProfileSummary,
+    ActiveSession, AuthTokens, AuthenticatedIdentity, DeviceMetadata, Email, NewRefreshSession,
+    PlainPassword, TvLoginChallenge, TvLoginStatus, User, UserProfileSummary,
 };
 use nuvio_domain::DomainError;
 use uuid::Uuid;
@@ -56,6 +56,10 @@ impl AuthService {
         }
     }
 
+    pub fn verify_access_token(&self, token: &str) -> Result<AuthenticatedIdentity, DomainError> {
+        self.tokens.verify_access_token(token)
+    }
+
     pub async fn signup(&self, cmd: SignupCommand) -> Result<AuthTokens, DomainError> {
         if !self.policy.signup_enabled {
             return Err(DomainError::Forbidden(
@@ -92,7 +96,9 @@ impl AuthService {
             .verify_password(cmd.password, user.password_hash.clone())
             .await?;
         if !valid {
-            return Err(DomainError::Unauthorized("invalid email or password".into()));
+            return Err(DomainError::Unauthorized(
+                "invalid email or password".into(),
+            ));
         }
 
         self.issue_session(&user, cmd.device, cmd.user_agent).await
@@ -196,7 +202,9 @@ impl AuthService {
         if normalized.is_empty() {
             return Err(DomainError::Validation("code is required".into()));
         }
-        self.repo.approve_tv_login_session(&normalized, user_id).await
+        self.repo
+            .approve_tv_login_session(&normalized, user_id)
+            .await
     }
 
     pub async fn exchange_tv_login(
@@ -214,7 +222,10 @@ impl AuthService {
             ));
         }
 
-        let user = self.repo.consume_tv_login_session(&normalized, nonce).await?;
+        let user = self
+            .repo
+            .consume_tv_login_session(&normalized, nonce)
+            .await?;
         self.issue_session(&user, device, user_agent).await
     }
 
@@ -255,16 +266,21 @@ mod tests {
 
     use async_trait::async_trait;
     use chrono::DateTime;
-    use nuvio_domain::auth::AuthenticatedIdentity;
 
     use super::*;
     use crate::ports::{GeneratedTokenPair, RotatedSession};
+
+    struct TestTvSession {
+        nonce: String,
+        status: String,
+        approved_user_id: Option<Uuid>,
+    }
 
     #[derive(Default)]
     struct InMemoryAuthRepo {
         users_by_id: Mutex<HashMap<Uuid, User>>,
         sessions: Mutex<HashMap<String, (Uuid, Uuid, bool)>>, // hash -> (user_id, family_id, revoked)
-        tv_sessions: Mutex<HashMap<String, (String, String, Option<Uuid>)>>, // code -> (nonce, status, approved_user_id)
+        tv_sessions: Mutex<HashMap<String, TestTvSession>>,
     }
 
     #[async_trait]
@@ -372,7 +388,11 @@ mod tests {
             let mut map = self.tv_sessions.lock().unwrap();
             map.insert(
                 code.to_string(),
-                (device_nonce.to_string(), "pending".to_string(), None),
+                TestTvSession {
+                    nonce: device_nonce.into(),
+                    status: "pending".into(),
+                    approved_user_id: None,
+                },
             );
             Ok(3)
         }
@@ -383,14 +403,14 @@ mod tests {
             device_nonce: &str,
         ) -> Result<TvLoginStatus, DomainError> {
             let map = self.tv_sessions.lock().unwrap();
-            let Some((nonce, status, _)) = map.get(code) else {
+            let Some(session) = map.get(code) else {
                 return Err(DomainError::NotFound("not found".into()));
             };
-            if nonce != device_nonce {
+            if session.nonce != device_nonce {
                 return Err(DomainError::NotFound("not found".into()));
             }
             Ok(TvLoginStatus {
-                status: status.clone(),
+                status: session.status.clone(),
                 expires_at: Utc::now() + Duration::minutes(2),
                 poll_interval_seconds: 3,
             })
@@ -402,11 +422,11 @@ mod tests {
             user_id: Uuid,
         ) -> Result<(), DomainError> {
             let mut map = self.tv_sessions.lock().unwrap();
-            let Some((_, status, approved)) = map.get_mut(code) else {
+            let Some(session) = map.get_mut(code) else {
                 return Err(DomainError::Validation("invalid code".into()));
             };
-            *status = "approved".into();
-            *approved = Some(user_id);
+            session.status = "approved".into();
+            session.approved_user_id = Some(user_id);
             Ok(())
         }
 
@@ -417,14 +437,14 @@ mod tests {
         ) -> Result<User, DomainError> {
             let uid = {
                 let mut map = self.tv_sessions.lock().unwrap();
-                let Some((nonce, status, approved)) = map.get_mut(code) else {
+                let Some(session) = map.get_mut(code) else {
                     return Err(DomainError::Validation("invalid code".into()));
                 };
-                if nonce != device_nonce || status != "approved" {
+                if session.nonce != device_nonce || session.status != "approved" {
                     return Err(DomainError::Validation("not approved".into()));
                 }
-                let uid = approved.unwrap();
-                *status = "exchanged".into();
+                let uid = session.approved_user_id.unwrap();
+                session.status = "exchanged".into();
                 uid
             };
             self.find_user_by_id(uid)
@@ -441,7 +461,11 @@ mod tests {
             Ok(format!("hashed:{password}"))
         }
 
-        async fn verify_password(&self, password: String, hash: String) -> Result<bool, DomainError> {
+        async fn verify_password(
+            &self,
+            password: String,
+            hash: String,
+        ) -> Result<bool, DomainError> {
             Ok(hash == format!("hashed:{password}"))
         }
     }

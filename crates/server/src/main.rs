@@ -1,21 +1,27 @@
+mod config;
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use nuvio_api::build_router;
-use nuvio_api::config::AppConfig;
-use nuvio_api::state::AppState;
+use axum::Router;
 use nuvio_application::{
     AuthPolicy, AuthService, DiscoveryService, HealthService, MaintenanceService, PartyService,
     ProfileService, StorageService, SyncService, TrackerService, VoiceService,
 };
+use nuvio_http::{build_router, state::Services};
 use nuvio_infrastructure::{
     connect_pool, run_migrations, Argon2PasswordHasher, InMemoryPartyHub, InMemoryVoiceHub,
     JwtTokenService, LocalFsStorage, PgAuthRepository, PgPartyRepository, PgProfileRepository,
     PgSyncRepository, PgTrackerRepository,
 };
+use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+
+use config::AppConfig;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -34,21 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("running database migrations...");
     run_migrations(&pool).await?;
 
-    // Composition root: wire concrete infrastructure adapters into application use cases.
-    let auth_repo = Arc::new(PgAuthRepository::new(pool.clone()));
-    let profile_repo = Arc::new(PgProfileRepository::new(pool.clone()));
-    let sync_repo = Arc::new(PgSyncRepository::new(pool.clone()));
-    let tracker_repo = Arc::new(PgTrackerRepository::new(pool.clone()));
-    let party_repo = Arc::new(PgPartyRepository::new(pool));
-    let password_hasher = Arc::new(Argon2PasswordHasher);
-    let token_service = Arc::new(JwtTokenService::new(
-        &config.jwt_secret,
-        config.public_url.clone(),
-        config.access_token_ttl_secs,
-    ));
-    let object_storage = Arc::new(LocalFsStorage::new(config.storage_dir.clone()));
-
-    let maintenance_service = MaintenanceService::new(tracker_repo.clone());
+    let (app, maintenance_service) = compose(&config, pool);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     // Background housekeeping worker (runs every 10 minutes with Postgres advisory lock).
@@ -83,7 +75,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let state = AppState {
+    let bind_addr = config.bind_addr;
+
+    let listener = TcpListener::bind(bind_addr).await?;
+    tracing::info!(%bind_addr, "nuvio-api listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    let _ = shutdown_tx.send(true);
+    let _ = maintenance_handle.await;
+
+    tracing::info!("nuvio-api shut down cleanly");
+    Ok(())
+}
+
+fn compose(config: &AppConfig, pool: PgPool) -> (Router, MaintenanceService) {
+    // Composition root: wire concrete infrastructure adapters into application use cases.
+    let auth_repo = Arc::new(PgAuthRepository::new(pool.clone()));
+    let profile_repo = Arc::new(PgProfileRepository::new(pool.clone()));
+    let sync_repo = Arc::new(PgSyncRepository::new(pool.clone()));
+    let tracker_repo = Arc::new(PgTrackerRepository::new(pool.clone()));
+    let party_repo = Arc::new(PgPartyRepository::new(pool));
+    let password_hasher = Arc::new(Argon2PasswordHasher);
+    let token_service = Arc::new(JwtTokenService::new(
+        &config.jwt_secret,
+        config.public_url.clone(),
+        config.access_token_ttl_secs,
+    ));
+    let object_storage = Arc::new(LocalFsStorage::new(config.storage_dir.clone()));
+
+    let maintenance_service = MaintenanceService::new(tracker_repo.clone());
+
+    let services = Services {
         auth_service: AuthService::new(
             auth_repo.clone(),
             password_hasher.clone(),
@@ -109,29 +134,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         party_service: PartyService::new(
             party_repo,
             Arc::new(InMemoryPartyHub::new()),
-            token_service.clone(),
+            token_service,
         ),
         voice_service: VoiceService::new(Arc::new(InMemoryVoiceHub::new())),
         health_service: HealthService::new(auth_repo),
         discovery_service: DiscoveryService::new(config.public_url.clone(), !config.disable_signup),
-        token_service,
     };
 
-    let bind_addr = config.bind_addr;
-    let app = build_router(state);
-
-    let listener = TcpListener::bind(bind_addr).await?;
-    tracing::info!(%bind_addr, "nuvio-api listening");
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-
-    let _ = shutdown_tx.send(true);
-    let _ = maintenance_handle.await;
-
-    tracing::info!("nuvio-api shut down cleanly");
-    Ok(())
+    (build_router(Arc::new(services)), maintenance_service)
 }
 
 async fn shutdown_signal() {
