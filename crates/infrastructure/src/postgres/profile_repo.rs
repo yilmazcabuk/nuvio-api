@@ -212,9 +212,14 @@ impl ProfileRepository for PgProfileRepository {
     ) -> Result<bool, DomainError> {
         let mut tx = self.pool.begin().await.map_err(map_db_err)?;
 
-        // Explicitly clear all profile-scoped tables in a single transaction
-        // (replaces legacy PL/pgSQL cleanup_profile_scoped_data_on_delete trigger).
-        const PROFILE_SCOPED_TABLES: &[&str] = &[
+        // Table identifiers must be literals. Only the user and profile are bound at runtime.
+        macro_rules! profile_deletes {
+            ($($table:literal),+ $(,)?) => {
+                [$(concat!("DELETE FROM ", $table, " WHERE user_id = $1 AND profile_id = $2")),+]
+            };
+        }
+
+        for sql in profile_deletes!(
             "addons",
             "plugins",
             "media_servers",
@@ -232,11 +237,8 @@ impl ProfileRepository for PgProfileRepository {
             "watched_item_events",
             "sync_push_audit_logs",
             "user_activity_events",
-        ];
-
-        for table in PROFILE_SCOPED_TABLES {
-            let sql = format!("DELETE FROM {table} WHERE user_id = $1 AND profile_id = $2");
-            sqlx::query(&sql)
+        ) {
+            sqlx::query(sql)
                 .bind(user_id)
                 .bind(profile_index)
                 .execute(&mut *tx)

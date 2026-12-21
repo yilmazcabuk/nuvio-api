@@ -63,13 +63,17 @@ pub struct JwtTokenService {
 }
 
 impl JwtTokenService {
-    pub fn new(jwt_secret: &str, issuer: String, access_token_ttl_secs: u64) -> Self {
-        Self {
-            encoding_key: EncodingKey::from_secret(jwt_secret.as_bytes()),
-            decoding_key: DecodingKey::from_secret(jwt_secret.as_bytes()),
+    pub fn new(
+        jwt_secret: &str,
+        issuer: String,
+        access_token_ttl_secs: u64,
+    ) -> jsonwebtoken::errors::Result<Self> {
+        Ok(Self {
+            encoding_key: EncodingKey::from_secret(jwt_secret.as_bytes())?,
+            decoding_key: DecodingKey::from_secret(jwt_secret.as_bytes())?,
             issuer,
             access_token_ttl_secs,
-        }
+        })
     }
 }
 
@@ -166,12 +170,18 @@ mod tests {
     }
 
     #[test]
+    fn jwt_rejects_empty_secret_at_construction() {
+        assert!(JwtTokenService::new("", "http://localhost:8080".into(), 900).is_err());
+    }
+
+    #[test]
     fn jwt_mints_verifies_and_rejects_tampered() {
         let svc = JwtTokenService::new(
             "super-secret-test-key-that-is-over-32-bytes",
             "http://localhost:8080".into(),
             900,
-        );
+        )
+        .unwrap();
         let uid = Uuid::new_v4();
         let token = svc.mint_access_token(uid, "user@example.com").unwrap();
         let ident = svc.verify_access_token(&token).unwrap();

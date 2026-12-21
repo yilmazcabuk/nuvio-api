@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("running database migrations...");
     run_migrations(&pool).await?;
 
-    let (app, maintenance_service) = compose(&config, pool);
+    let (app, maintenance_service) = compose(&config, pool)?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     // Background housekeeping worker (runs every 10 minutes with Postgres advisory lock).
@@ -91,7 +91,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn compose(config: &AppConfig, pool: PgPool) -> (Router, MaintenanceService) {
+fn compose(
+    config: &AppConfig,
+    pool: PgPool,
+) -> Result<(Router, MaintenanceService), Box<dyn std::error::Error>> {
     // Composition root: wire concrete infrastructure adapters into application use cases.
     let auth_repo = Arc::new(PgAuthRepository::new(pool.clone()));
     let profile_repo = Arc::new(PgProfileRepository::new(pool.clone()));
@@ -103,7 +106,7 @@ fn compose(config: &AppConfig, pool: PgPool) -> (Router, MaintenanceService) {
         &config.jwt_secret,
         config.public_url.clone(),
         config.access_token_ttl_secs,
-    ));
+    )?);
     let object_storage = Arc::new(LocalFsStorage::new(config.storage_dir.clone()));
 
     let maintenance_service = MaintenanceService::new(tracker_repo.clone());
@@ -141,7 +144,7 @@ fn compose(config: &AppConfig, pool: PgPool) -> (Router, MaintenanceService) {
         discovery_service: DiscoveryService::new(config.public_url.clone(), !config.disable_signup),
     };
 
-    (build_router(Arc::new(services)), maintenance_service)
+    Ok((build_router(Arc::new(services)), maintenance_service))
 }
 
 async fn shutdown_signal() {

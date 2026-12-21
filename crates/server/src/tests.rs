@@ -22,7 +22,7 @@ fn test_app() -> Router {
         storage_dir: "./data/test-storage".into(),
     };
     let pool = connect_pool_lazy(&config.database).unwrap();
-    compose(&config, pool).0
+    compose(&config, pool).unwrap().0
 }
 
 #[tokio::test]
