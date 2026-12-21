@@ -1,3 +1,7 @@
+mod realtime;
+
+pub use realtime::{PartyHub, Subscription, VoiceHub};
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nuvio_domain::auth::{
@@ -481,25 +485,4 @@ pub trait PartyRepository: Send + Sync {
         after_id: Option<i64>,
         limit: i64,
     ) -> Result<nuvio_domain::party::PartyChatHistory, DomainError>;
-}
-
-/// Outbound port for publishing real-time Watch Party events to connected WebSocket clients.
-pub trait PartyRealtimePublisher: Send + Sync {
-    fn publish(&self, party_id: Uuid, event: nuvio_domain::party::PartyRealtimeEvent);
-}
-
-/// Outbound real-time port for Watch Party voice chat rooms (audio relay + WebRTC signaling).
-pub trait VoiceHub: Send + Sync {
-    fn join(&self, party_id: Uuid, participant: nuvio_domain::voice::VoiceParticipant) -> bool;
-    fn leave(&self, party_id: Uuid, member_id: Uuid);
-    fn update_state(
-        &self,
-        party_id: Uuid,
-        member_id: Uuid,
-        muted: bool,
-        deafened: bool,
-        speaking: bool,
-    ) -> Option<nuvio_domain::voice::VoiceParticipant>;
-    fn list_participants(&self, party_id: Uuid) -> Vec<nuvio_domain::voice::VoiceParticipant>;
-    fn publish(&self, party_id: Uuid, packet: nuvio_domain::voice::VoicePacket);
 }

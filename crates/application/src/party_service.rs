@@ -1,35 +1,32 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
 use nuvio_domain::party::{
-    ChatMessageBody, PartyChatHistory, PartyChatSendResult, PartyCode, PartyIdentity, PartyPreview,
-    PartyRealtimeEvent, PartySnapshot, SocketPermissions, DEFAULT_MAX_PARTY_MEMBERS,
+    ChatMessageBody, PartyChatHistory, PartyChatSendResult, PartyCode, PartyEvent, PartyIdentity,
+    PartyPreview, PartyRealtimeEvent, PartySnapshot, SocketPermissions, DEFAULT_MAX_PARTY_MEMBERS,
     MAX_CHAT_HISTORY_LIMIT,
 };
 use nuvio_domain::profile::ProfileIndex;
 use nuvio_domain::DomainError;
 use uuid::Uuid;
 
-use crate::ports::{PartyRealtimePublisher, PartyRepository, TokenService};
+use crate::ports::{PartyHub, PartyRepository, Subscription, TokenService};
 
 #[derive(Clone)]
 pub struct PartyService {
     repo: Arc<dyn PartyRepository>,
-    publisher: Arc<dyn PartyRealtimePublisher>,
+    hub: Arc<dyn PartyHub>,
     tokens: Arc<dyn TokenService>,
 }
 
 impl PartyService {
     pub fn new(
         repo: Arc<dyn PartyRepository>,
-        publisher: Arc<dyn PartyRealtimePublisher>,
+        hub: Arc<dyn PartyHub>,
         tokens: Arc<dyn TokenService>,
     ) -> Self {
-        Self {
-            repo,
-            publisher,
-            tokens,
-        }
+        Self { repo, hub, tokens }
     }
 
     async fn authorize_device<'a>(
@@ -55,6 +52,62 @@ impl PartyService {
             .socket_permissions(party, user, member)
             .await?
             .ok_or_else(|| DomainError::Forbidden("inactive party member".into()))
+    }
+
+    pub fn subscribe(&self, party_id: Uuid) -> Subscription<PartyRealtimeEvent> {
+        self.hub.subscribe(party_id)
+    }
+
+    pub fn presence(&self, party_id: Uuid) -> HashMap<Uuid, String> {
+        self.hub.presence(party_id)
+    }
+
+    pub async fn track_presence(
+        &self,
+        party: Uuid,
+        user: Uuid,
+        member: Uuid,
+        state_json: String,
+    ) -> Result<(), DomainError> {
+        self.socket_permissions(party, user, member).await?;
+        self.hub.track_presence(party, member, state_json);
+        Ok(())
+    }
+
+    pub fn untrack_presence(&self, party: Uuid, member: Uuid) {
+        self.hub.untrack_presence(party, member);
+    }
+
+    pub async fn broadcast(
+        &self,
+        party: Uuid,
+        user: Uuid,
+        member: Uuid,
+        event: String,
+        payload_json: String,
+    ) -> Result<(), DomainError> {
+        let permissions = self.socket_permissions(party, user, member).await?;
+        if permissions.can_broadcast(&event) {
+            self.publish(
+                party,
+                Some(member),
+                PartyEvent::Broadcast {
+                    event,
+                    payload_json,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn publish(&self, party_id: Uuid, sender_member_id: Option<Uuid>, payload: PartyEvent) {
+        self.hub.publish(
+            party_id,
+            PartyRealtimeEvent {
+                sender_member_id,
+                payload,
+            },
+        );
     }
 
     pub fn enabled(&self) -> bool {
@@ -104,15 +157,12 @@ impl PartyService {
 
         if let (Some(party), Some(member_id)) = (&snapshot.party, snapshot.member_id) {
             if let Some(member) = snapshot.members.iter().find(|m| m.id == member_id) {
-                let name = escape_json_str(&member.display_name);
-                self.publisher.publish(
+                self.publish(
                     party.id,
-                    PartyRealtimeEvent {
-                        event: "member_joined".into(),
-                        payload_json: format!(
-                            r#"{{"member_id":"{member_id}","display_name":"{name}"}}"#
-                        ),
-                        sender_member_id: Some(member_id),
+                    Some(member_id),
+                    PartyEvent::MemberJoined {
+                        member_id,
+                        display_name: member.display_name.clone(),
                     },
                 );
             }
@@ -165,25 +215,22 @@ impl PartyService {
 
         if snapshot.error.is_none() {
             if let Some(media) = media_json {
-                self.publisher.publish(
+                self.publish(
                     party_id,
-                    PartyRealtimeEvent {
-                        event: "media".into(),
-                        payload_json: format!(
-                            r#"{{"media":{media},"playback":{}}}"#,
-                            playback_json.unwrap_or("null")
-                        ),
-                        sender_member_id: snapshot.member_id,
+                    snapshot.member_id,
+                    PartyEvent::Media {
+                        media_json: media.into(),
+                        playback_json: playback_json.map(str::to_owned),
                     },
                 );
             }
             if let Some(playback) = playback_json {
-                self.publisher.publish(
+                self.publish(
                     party_id,
-                    PartyRealtimeEvent {
+                    snapshot.member_id,
+                    PartyEvent::Broadcast {
                         event: "state".into(),
-                        payload_json: playback.to_string(),
-                        sender_member_id: snapshot.member_id,
+                        payload_json: playback.into(),
                     },
                 );
             }
@@ -201,17 +248,12 @@ impl PartyService {
         let device_id = self.authorize_device(party_id, user_id, device_id).await?;
         let snapshot = self.repo.leave_party(party_id, device_id).await?;
         if let Some(member_id) = snapshot.member_id {
-            self.publisher.publish(
+            self.publish(
                 party_id,
-                PartyRealtimeEvent {
-                    event: "member_left".into(),
-                    payload_json: match snapshot.party.as_ref().and_then(|p| p.host_member_id) {
-                        Some(host) => {
-                            format!(r#"{{"member_id":"{member_id}","host_member_id":"{host}"}}"#)
-                        }
-                        None => format!(r#"{{"member_id":"{member_id}"}}"#),
-                    },
-                    sender_member_id: Some(member_id),
+                Some(member_id),
+                PartyEvent::MemberLeft {
+                    member_id,
+                    host_member_id: snapshot.party.as_ref().and_then(|p| p.host_member_id),
                 },
             );
         }
@@ -227,14 +269,7 @@ impl PartyService {
         let device_id = self.authorize_device(party_id, user_id, device_id).await?;
         let snapshot = self.repo.end_party(party_id, device_id).await?;
         if snapshot.error.is_none() {
-            self.publisher.publish(
-                party_id,
-                PartyRealtimeEvent {
-                    event: "ended".into(),
-                    payload_json: format!(r#"{{"party_id":"{party_id}"}}"#),
-                    sender_member_id: snapshot.member_id,
-                },
-            );
+            self.publish(party_id, snapshot.member_id, PartyEvent::Ended { party_id });
         }
         Ok(snapshot)
     }
@@ -252,13 +287,10 @@ impl PartyService {
             .set_host_only(party_id, device_id, host_only)
             .await?;
         if snapshot.error.is_none() {
-            self.publisher.publish(
+            self.publish(
                 party_id,
-                PartyRealtimeEvent {
-                    event: "control".into(),
-                    payload_json: format!(r#"{{"host_only":{host_only}}}"#),
-                    sender_member_id: snapshot.member_id,
-                },
+                snapshot.member_id,
+                PartyEvent::Control { host_only },
             );
         }
         Ok(snapshot)
@@ -277,14 +309,11 @@ impl PartyService {
             .remove_member(party_id, device_id, target_member_id)
             .await?;
         if snapshot.error.is_none() {
-            self.publisher.publish(
+            self.publish(
                 party_id,
-                PartyRealtimeEvent {
-                    event: "member_left".into(),
-                    payload_json: format!(
-                        r#"{{"member_id":"{target_member_id}","reason":"removed"}}"#
-                    ),
-                    sender_member_id: snapshot.member_id,
+                snapshot.member_id,
+                PartyEvent::MemberRemoved {
+                    member_id: target_member_id,
                 },
             );
         }
@@ -317,32 +346,9 @@ impl PartyService {
             .await?;
 
         if let Some(ref msg) = result.message {
-            let name = escape_json_str(&msg.name);
-            let body_esc = escape_json_str(&msg.body);
-            let avatar_url = match &msg.avatar_url {
-                Some(u) => format!("\"{}\"", escape_json_str(u)),
-                None => "null".to_string(),
-            };
-            let avatar_color = match &msg.avatar_color {
-                Some(c) => format!("\"{}\"", escape_json_str(c)),
-                None => "null".to_string(),
-            };
-            let cid = match &msg.client_id {
-                Some(c) => format!("\"{}\"", escape_json_str(c)),
-                None => "null".to_string(),
-            };
-            let payload_json = format!(
-                r#"{{"id":{},"member_id":"{}","name":"{}","avatar_url":{},"avatar_color":{},"body":"{}","client_id":{},"sent_at":{},"mine":false}}"#,
-                msg.id, msg.member_id, name, avatar_url, avatar_color, body_esc, cid, msg.sent_at
-            );
-            self.publisher.publish(
-                party_id,
-                PartyRealtimeEvent {
-                    event: "chat".into(),
-                    payload_json,
-                    sender_member_id: Some(msg.member_id),
-                },
-            );
+            let mut broadcast = msg.clone();
+            broadcast.mine = false;
+            self.publish(party_id, Some(msg.member_id), PartyEvent::Chat(broadcast));
         }
 
         Ok(result)
@@ -365,22 +371,6 @@ impl PartyService {
     }
 }
 
-fn escape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -393,13 +383,25 @@ mod tests {
     use crate::ports::GeneratedTokenPair;
 
     #[derive(Default)]
-    struct RecordingPublisher {
-        events: Mutex<Vec<(Uuid, String)>>,
+    struct RecordingHub {
+        events: Mutex<Vec<(Uuid, PartyRealtimeEvent)>>,
     }
 
-    impl PartyRealtimePublisher for RecordingPublisher {
+    impl PartyHub for RecordingHub {
+        fn subscribe(&self, _: Uuid) -> Subscription<PartyRealtimeEvent> {
+            unimplemented!()
+        }
+        fn presence(&self, _: Uuid) -> HashMap<Uuid, String> {
+            unimplemented!()
+        }
+        fn track_presence(&self, _: Uuid, _: Uuid, _: String) {
+            unimplemented!()
+        }
+        fn untrack_presence(&self, _: Uuid, _: Uuid) {
+            unimplemented!()
+        }
         fn publish(&self, party_id: Uuid, event: PartyRealtimeEvent) {
-            self.events.lock().unwrap().push((party_id, event.event));
+            self.events.lock().unwrap().push((party_id, event));
         }
     }
 
@@ -615,13 +617,13 @@ mod tests {
     async fn unauthorized_devices_cannot_mutate_a_room_or_read_chat() {
         let party = Uuid::new_v4();
         let user = Uuid::new_v4();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let hub = Arc::new(RecordingHub::default());
         let svc = PartyService::new(
             Arc::new(StubPartyRepo {
                 party_id: party,
                 member_id: Uuid::new_v4(),
             }),
-            publisher.clone(),
+            hub.clone(),
             Arc::new(StubTokens),
         );
 
@@ -645,20 +647,20 @@ mod tests {
             svc.list_messages(party, user, "unknown", None).await,
             Err(DomainError::Forbidden(_))
         ));
-        assert!(publisher.events.lock().unwrap().is_empty());
+        assert!(hub.events.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn create_update_chat_and_end_publish_realtime_events() {
         let party_id = Uuid::new_v4();
         let member_id = Uuid::new_v4();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let hub = Arc::new(RecordingHub::default());
         let svc = PartyService::new(
             Arc::new(StubPartyRepo {
                 party_id,
                 member_id,
             }),
-            publisher.clone(),
+            hub.clone(),
             Arc::new(StubTokens),
         );
 
@@ -700,13 +702,17 @@ mod tests {
             .unwrap();
         svc.end(party_id, user_id, "dev-1").await.unwrap();
 
-        let events: Vec<String> = publisher
-            .events
-            .lock()
-            .unwrap()
+        let events = hub.events.lock().unwrap();
+        assert!(events
             .iter()
-            .map(|(_, e)| e.clone())
-            .collect();
-        assert_eq!(events, vec!["media", "state", "control", "chat", "ended"]);
+            .all(|(room, e)| *room == party_id && e.sender_member_id == Some(member_id)));
+        let payloads: Vec<_> = events.iter().map(|(_, e)| &e.payload).collect();
+        assert!(matches!(payloads.as_slice(), [
+            PartyEvent::Media { .. },
+            PartyEvent::Broadcast { event, .. },
+            PartyEvent::Control { host_only: true },
+            PartyEvent::Chat(message),
+            PartyEvent::Ended { .. },
+        ] if event == "state" && !message.mine && message.body == "hi!"));
     }
 }

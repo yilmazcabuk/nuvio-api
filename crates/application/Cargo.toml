@@ -4,10 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# Application layer: depends ONLY on nuvio-domain + trait/time/id primitives.
+# Application layer: domain types and runtime-independent primitives.
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+futures-core.workspace = true
 nuvio-domain = { path = "../domain" }
 uuid.workspace = true
 

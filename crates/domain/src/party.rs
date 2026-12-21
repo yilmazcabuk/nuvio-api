@@ -175,12 +175,59 @@ pub struct PartyChatHistory {
     pub error: Option<String>,
 }
 
-/// Real-time event broadcast inside a party room over WebSocket.
+/// Room events carry domain data. Only client-defined media and state stay opaque.
 #[derive(Debug, Clone)]
 pub struct PartyRealtimeEvent {
-    pub event: String,
-    pub payload_json: String,
     pub sender_member_id: Option<Uuid>,
+    pub payload: PartyEvent,
+}
+
+#[derive(Debug, Clone)]
+pub enum PartyEvent {
+    MemberJoined {
+        member_id: Uuid,
+        display_name: String,
+    },
+    MemberLeft {
+        member_id: Uuid,
+        host_member_id: Option<Uuid>,
+    },
+    MemberRemoved {
+        member_id: Uuid,
+    },
+    Ended {
+        party_id: Uuid,
+    },
+    Control {
+        host_only: bool,
+    },
+    Chat(PartyChatMessage),
+    Media {
+        media_json: String,
+        playback_json: Option<String>,
+    },
+    Broadcast {
+        event: String,
+        payload_json: String,
+    },
+    Presence {
+        member_id: Uuid,
+        state_json: String,
+        joined: bool,
+    },
+}
+
+impl PartyEvent {
+    /// Party and voice connections must end together when a seat is revoked.
+    pub fn closes_session(&self, member: Uuid) -> bool {
+        match self {
+            Self::Ended { .. } => true,
+            Self::MemberLeft { member_id, .. } | Self::MemberRemoved { member_id } => {
+                *member_id == member
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

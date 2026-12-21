@@ -40,8 +40,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sync_repo = Arc::new(PgSyncRepository::new(pool.clone()));
     let tracker_repo = Arc::new(PgTrackerRepository::new(pool.clone()));
     let party_repo = Arc::new(PgPartyRepository::new(pool));
-    let party_hub = InMemoryPartyHub::new();
-    let voice_hub = InMemoryVoiceHub::new();
     let password_hasher = Arc::new(Argon2PasswordHasher);
     let token_service = Arc::new(JwtTokenService::new(
         &config.jwt_secret,
@@ -110,12 +108,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracker_service: TrackerService::new(tracker_repo),
         party_service: PartyService::new(
             party_repo,
-            Arc::new(party_hub.clone()),
+            Arc::new(InMemoryPartyHub::new()),
             token_service.clone(),
         ),
-        party_hub,
-        voice_service: VoiceService::new(Arc::new(voice_hub.clone())),
-        voice_hub,
+        voice_service: VoiceService::new(Arc::new(InMemoryVoiceHub::new())),
         health_service: HealthService::new(auth_repo),
         discovery_service: DiscoveryService::new(config.public_url.clone(), !config.disable_signup),
         token_service,

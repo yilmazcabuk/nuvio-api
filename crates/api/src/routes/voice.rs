@@ -3,13 +3,14 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
-use nuvio_domain::voice::{VoicePacket, VoiceStateUpdate};
+use nuvio_domain::voice::{VoiceStateUpdate, MAX_VOICE_FRAME_BYTES};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::dto::VoiceParticipantDto;
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
+use crate::realtime::voice_frame;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -85,9 +86,11 @@ pub async fn voice_ws(
         .party_service
         .socket_permissions(party_id, identity.user_id, member)
         .await?;
-    Ok(ws.max_message_size(16384).on_upgrade(move |socket| {
-        handle_voice_ws(state, party_id, member, identity.user_id, socket)
-    }))
+    Ok(ws
+        .max_message_size(MAX_VOICE_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_voice_ws(state, party_id, member, identity.user_id, socket)
+        }))
 }
 
 async fn handle_voice_ws(
@@ -98,9 +101,9 @@ async fn handle_voice_ws(
     socket: WebSocket,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut rx = state.voice_hub.subscribe(party_id);
+    let mut rx = state.voice_service.subscribe(party_id);
 
-    let mut changes = state.party_hub.subscribe(party_id);
+    let mut changes = state.party_service.subscribe(party_id);
     let Ok(permissions) = state
         .party_service
         .socket_permissions(party_id, user_id, member_id)
@@ -116,66 +119,37 @@ async fn handle_voice_ws(
         return;
     }
 
-    let voice_hub_for_tx = state.voice_hub.clone();
-    let mut send_task = tokio::spawn(async move {
-        while let Ok(packet) = rx.recv().await {
-            match packet {
-                VoicePacket::Audio {
-                    sender_member_id,
-                    frame,
-                } => {
-                    if sender_member_id == member_id {
-                        continue;
-                    }
-                    if voice_hub_for_tx.is_deafened(party_id, member_id) {
-                        continue;
-                    }
-                    let mut out = Vec::with_capacity(16 + frame.len());
-                    out.extend_from_slice(sender_member_id.as_bytes());
-                    out.extend_from_slice(&frame);
-                    if ws_tx.send(Message::Binary(out.into())).await.is_err() {
-                        break;
-                    }
-                }
-                VoicePacket::Control {
-                    sender_member_id,
-                    target_member_id,
-                    payload_json,
-                } => {
-                    if let Some(target) = target_member_id {
-                        if target != member_id {
-                            continue;
-                        }
-                    } else if sender_member_id == Some(member_id) {
-                        continue;
-                    }
-                    if ws_tx
-                        .send(Message::Text(payload_json.into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+    let send_packets = async {
+        while let Some(packet) = rx.next().await {
+            if !state
+                .voice_service
+                .should_deliver(party_id, member_id, &packet)
+            {
+                continue;
+            }
+            let Ok(message) = voice_frame(&packet) else {
+                break;
+            };
+            if ws_tx.send(message).await.is_err() {
+                break;
             }
         }
-    });
+    };
+    tokio::pin!(send_packets);
 
     loop {
         let msg = tokio::select! {
-            _ = &mut send_task => break,
-            change = changes.recv() => {
-                let Ok(change) = change else { break };
-                if change.event == "ended" || (change.event == "member_left" && serde_json::from_str::<serde_json::Value>(&change.payload_json).is_ok_and(|v| v["member_id"] == member_id.to_string())) { break; }
+            _ = &mut send_packets => break,
+            change = changes.next() => {
+                let Some(change) = change else { break };
+                if change.payload.closes_session(member_id) { break; }
                 continue;
             }
             value = ws_rx.next() => match value { Some(Ok(msg)) => msg, _ => break },
         };
         match msg {
             Message::Binary(bytes) => {
-                let _ = state
-                    .voice_service
-                    .relay_audio(party_id, member_id, bytes.to_vec());
+                let _ = state.voice_service.relay_audio(party_id, member_id, &bytes);
             }
             Message::Text(text) => {
                 let Ok(frame) = serde_json::from_str::<IncomingVoiceFrame>(&text) else {
@@ -198,13 +172,12 @@ async fn handle_voice_ws(
                         );
                     }
                     IncomingVoiceFrame::Signal { to, payload } => {
-                        let wrapped = format!(
-                            r#"{{"type":"signal","from":"{member_id}","payload":{}}}"#,
-                            payload
+                        state.voice_service.relay_signal(
+                            party_id,
+                            member_id,
+                            to,
+                            payload.to_string(),
                         );
-                        state
-                            .voice_service
-                            .relay_signal(party_id, member_id, to, wrapped);
                     }
                 }
             }
@@ -214,5 +187,4 @@ async fn handle_voice_ws(
     }
 
     state.voice_service.leave(party_id, member_id);
-    send_task.abort();
 }

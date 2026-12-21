@@ -2,6 +2,7 @@ pub mod config;
 pub mod dto;
 pub mod error;
 pub mod extractors;
+mod realtime;
 pub mod routes;
 pub mod state;
 
@@ -466,8 +467,6 @@ mod tests {
         let sync_repo = Arc::new(PgSyncRepository::new(pool.clone()));
         let tracker_repo = Arc::new(PgTrackerRepository::new(pool.clone()));
         let party_repo = Arc::new(PgPartyRepository::new(pool));
-        let party_hub = InMemoryPartyHub::new();
-        let voice_hub = InMemoryVoiceHub::new();
         let hasher = Arc::new(Argon2PasswordHasher);
         let tokens = Arc::new(JwtTokenService::new(
             "test-secret-that-is-definitely-longer-than-32-chars",
@@ -497,12 +496,10 @@ mod tests {
             tracker_service: TrackerService::new(tracker_repo),
             party_service: PartyService::new(
                 party_repo,
-                Arc::new(party_hub.clone()),
+                Arc::new(InMemoryPartyHub::new()),
                 tokens.clone(),
             ),
-            party_hub,
-            voice_service: VoiceService::new(Arc::new(voice_hub.clone())),
-            voice_hub,
+            voice_service: VoiceService::new(Arc::new(InMemoryVoiceHub::new())),
             health_service: HealthService::new(auth_repo),
             discovery_service: DiscoveryService::new("https://nuvio.example.com".into(), true),
             token_service: tokens,

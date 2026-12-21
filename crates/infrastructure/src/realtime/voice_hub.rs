@@ -1,21 +1,16 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
-use nuvio_application::ports::VoiceHub;
-use nuvio_domain::voice::{VoicePacket, VoiceParticipant};
-use tokio::sync::broadcast;
+use nuvio_application::ports::{Subscription, VoiceHub};
+use nuvio_domain::voice::{VoicePacket, VoiceParticipant, VoiceStateUpdate};
 use uuid::Uuid;
 
-const VOICE_CHANNEL_CAPACITY: usize = 512;
+use super::channels::RoomChannels;
 
-/// In-process Watch Party voice chat hub backed by Tokio broadcast channels.
-/// Supports both:
-/// - Low-latency binary audio frame relay (zero external SFU/TURN required)
-/// - Targeted WebRTC signaling relay (offer/answer/ICE) for future P2P upgrades
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct InMemoryVoiceHub {
-    channels: Arc<RwLock<HashMap<Uuid, broadcast::Sender<VoicePacket>>>>,
-    participants: Arc<RwLock<HashMap<Uuid, HashMap<Uuid, VoiceParticipant>>>>,
+    channels: RoomChannels<VoicePacket, 512>,
+    participants: RwLock<HashMap<Uuid, HashMap<Uuid, VoiceParticipant>>>,
 }
 
 impl InMemoryVoiceHub {
@@ -23,57 +18,40 @@ impl InMemoryVoiceHub {
         Self::default()
     }
 
-    pub fn subscribe(&self, party_id: Uuid) -> broadcast::Receiver<VoicePacket> {
-        let mut channels = self.channels.write().unwrap();
-        let tx = channels
-            .entry(party_id)
-            .or_insert_with(|| broadcast::channel(VOICE_CHANNEL_CAPACITY).0);
-        tx.subscribe()
-    }
-
-    pub fn is_deafened(&self, party_id: Uuid, member_id: Uuid) -> bool {
-        self.participants
-            .read()
-            .unwrap()
-            .get(&party_id)
-            .and_then(|room| room.get(&member_id))
-            .map(|p| p.deafened)
-            .unwrap_or(false)
-    }
-
     fn broadcast_participants(&self, party_id: Uuid) {
-        let list = self.list_participants(party_id);
-        let items: Vec<String> = list
-            .into_iter()
-            .map(|p| {
-                format!(
-                    r#"{{"member_id":"{}","display_name":"{}","muted":{},"deafened":{},"speaking":{}}}"#,
-                    p.member_id,
-                    escape_json(&p.display_name),
-                    p.muted,
-                    p.deafened,
-                    p.speaking
-                )
-            })
-            .collect();
-        let payload_json = format!(r#"{{"type":"participants","participants":[{}]}}"#, items.join(","));
         self.publish(
             party_id,
-            VoicePacket::Control {
-                sender_member_id: None,
-                target_member_id: None,
-                payload_json,
-            },
+            VoicePacket::Participants(self.list_participants(party_id)),
         );
     }
 }
 
 impl VoiceHub for InMemoryVoiceHub {
+    fn subscribe(&self, party_id: Uuid) -> Subscription<VoicePacket> {
+        self.channels.subscribe(party_id)
+    }
+
+    fn publish(&self, party_id: Uuid, packet: VoicePacket) {
+        self.channels.publish(party_id, packet);
+    }
+
+    fn participant_state(&self, party_id: Uuid, member_id: Uuid) -> Option<VoiceStateUpdate> {
+        let rooms = self.participants.read().unwrap();
+        let participant = rooms.get(&party_id)?.get(&member_id)?;
+        Some(VoiceStateUpdate {
+            muted: participant.muted,
+            deafened: participant.deafened,
+            speaking: participant.speaking,
+        })
+    }
+
     fn join(&self, party_id: Uuid, participant: VoiceParticipant) -> bool {
         {
             let mut rooms = self.participants.write().unwrap();
             let room = rooms.entry(party_id).or_default();
-            if room.contains_key(&participant.member_id) { return false; }
+            if room.contains_key(&participant.member_id) {
+                return false;
+            }
             room.insert(participant.member_id, participant);
         }
         self.broadcast_participants(party_id);
@@ -91,30 +69,19 @@ impl VoiceHub for InMemoryVoiceHub {
             }
         }
         self.broadcast_participants(party_id);
-
-        let mut channels = self.channels.write().unwrap();
-        if let Some(tx) = channels.get(&party_id) {
-            if tx.receiver_count() == 0 {
-                channels.remove(&party_id);
-            }
-        }
     }
 
     fn update_state(
         &self,
         party_id: Uuid,
         member_id: Uuid,
-        muted: bool,
-        deafened: bool,
-        speaking: bool,
+        update: VoiceStateUpdate,
     ) -> Option<VoiceParticipant> {
         let updated = {
             let mut rooms = self.participants.write().unwrap();
-            let room = rooms.get_mut(&party_id)?;
-            let existing = room.remove(&member_id)?;
-            let next = existing.with_state(muted, deafened, speaking);
-            room.insert(member_id, next.clone());
-            next
+            let participant = rooms.get_mut(&party_id)?.get_mut(&member_id)?;
+            participant.set_state(update);
+            participant.clone()
         };
         self.broadcast_participants(party_id);
         Some(updated)
@@ -129,55 +96,75 @@ impl VoiceHub for InMemoryVoiceHub {
         list.sort_by(|a, b| a.display_name.cmp(&b.display_name));
         list
     }
-
-    fn publish(&self, party_id: Uuid, packet: VoicePacket) {
-        let channels = self.channels.read().unwrap();
-        if let Some(tx) = channels.get(&party_id) {
-            let _ = tx.send(packet);
-        }
-    }
-}
-
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use futures_util::{FutureExt, StreamExt};
+    use nuvio_application::VoiceService;
+
     use super::*;
 
-    #[test]
-    fn voice_hub_tracks_join_state_and_leave() {
-        let hub = InMemoryVoiceHub::new();
-        let party_id = Uuid::new_v4();
+    #[tokio::test]
+    async fn relay_checks_senders_and_recipients_without_echoing_audio() {
+        let hub = Arc::new(InMemoryVoiceHub::new());
+        let svc = VoiceService::new(hub.clone());
+        let party = Uuid::new_v4();
         let alice = Uuid::new_v4();
-        let mut rx = hub.subscribe(party_id);
+        let bob = Uuid::new_v4();
+        let mut rx = svc.subscribe(party);
 
-        hub.join(
-            party_id,
-            VoiceParticipant::new(alice, "Alice".into()).unwrap(),
-        );
-        assert_eq!(hub.list_participants(party_id).len(), 1);
-        assert!(matches!(rx.try_recv().unwrap(), VoicePacket::Control { .. }));
+        svc.join(party, alice, "Alice".into()).unwrap();
+        assert!(svc.join(party, alice, "Other".into()).is_err());
+        svc.join(party, bob, "Bob".into()).unwrap();
+        for count in 1..=2 {
+            assert!(
+                matches!(&*rx.next().await.unwrap(), VoicePacket::Participants(list) if list.len() == count)
+            );
+        }
+        // Muted by default, or absent from this room.
+        svc.relay_audio(party, alice, &[1]).unwrap();
+        svc.relay_audio(party, Uuid::new_v4(), &[1]).unwrap();
+        assert!(rx.next().now_or_never().is_none());
 
-        let updated = hub.update_state(party_id, alice, false, true, true).unwrap();
-        assert!(updated.deafened);
+        let active = VoiceStateUpdate {
+            muted: false,
+            deafened: false,
+            speaking: true,
+        };
+        svc.update_state(party, alice, active).unwrap();
+        rx.next().await.unwrap();
+        svc.relay_audio(party, alice, &[1, 2]).unwrap();
+        let audio = rx.next().await.unwrap();
+        assert!(matches!(&*audio, VoicePacket::Audio { frame, .. } if frame == &[1, 2]));
+        assert!(!svc.should_deliver(party, alice, &audio));
+        assert!(svc.should_deliver(party, bob, &audio));
+
+        let updated = svc
+            .update_state(
+                party,
+                bob,
+                VoiceStateUpdate {
+                    deafened: true,
+                    ..active
+                },
+            )
+            .unwrap();
         assert!(!updated.speaking);
-        assert!(hub.is_deafened(party_id, alice));
+        rx.next().await.unwrap();
+        assert!(!svc.should_deliver(party, bob, &audio));
+        svc.relay_audio(party, bob, &[3]).unwrap();
+        assert!(rx.next().now_or_never().is_none());
 
-        hub.leave(party_id, alice);
-        assert!(hub.list_participants(party_id).is_empty());
+        svc.relay_signal(party, alice, Some(bob), "{}".into());
+        let signal = rx.next().await.unwrap();
+        assert!(svc.should_deliver(party, bob, &signal));
+        assert!(!svc.should_deliver(party, alice, &signal));
+        assert!(!svc.should_deliver(party, Uuid::new_v4(), &signal));
+        svc.leave(party, alice);
+        svc.leave(party, bob);
+        assert!(svc.list_participants(party).is_empty());
     }
 }

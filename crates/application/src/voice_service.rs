@@ -4,7 +4,7 @@ use nuvio_domain::voice::{validate_audio_frame, VoicePacket, VoiceParticipant, V
 use nuvio_domain::DomainError;
 use uuid::Uuid;
 
-use crate::ports::VoiceHub;
+use crate::ports::{Subscription, VoiceHub};
 
 #[derive(Clone)]
 pub struct VoiceService {
@@ -16,17 +16,44 @@ impl VoiceService {
         Self { hub }
     }
 
+    pub fn subscribe(&self, party_id: Uuid) -> Subscription<VoicePacket> {
+        self.hub.subscribe(party_id)
+    }
+
+    pub fn should_deliver(&self, party_id: Uuid, member_id: Uuid, packet: &VoicePacket) -> bool {
+        match packet {
+            VoicePacket::Audio {
+                sender_member_id, ..
+            } => {
+                *sender_member_id != member_id
+                    && self
+                        .hub
+                        .participant_state(party_id, member_id)
+                        .is_some_and(|state| !state.deafened)
+            }
+            VoicePacket::Participants(_) => true,
+            VoicePacket::Signal {
+                sender_member_id,
+                target_member_id,
+                ..
+            } => match target_member_id {
+                Some(target) => *target == member_id,
+                None => *sender_member_id != member_id,
+            },
+        }
+    }
+
     pub fn join(
         &self,
         party_id: Uuid,
         member_id: Uuid,
         display_name: String,
-    ) -> Result<Vec<VoiceParticipant>, DomainError> {
+    ) -> Result<(), DomainError> {
         let participant = VoiceParticipant::new(member_id, display_name)?;
         if !self.hub.join(party_id, participant) {
             return Err(DomainError::Conflict("voice session already active".into()));
         }
-        Ok(self.hub.list_participants(party_id))
+        Ok(())
     }
 
     pub fn leave(&self, party_id: Uuid, member_id: Uuid) {
@@ -43,39 +70,28 @@ impl VoiceService {
         member_id: Uuid,
         update: VoiceStateUpdate,
     ) -> Option<VoiceParticipant> {
-        self.hub.update_state(
-            party_id,
-            member_id,
-            update.muted,
-            update.deafened,
-            update.speaking,
-        )
+        self.hub.update_state(party_id, member_id, update)
     }
 
     pub fn relay_audio(
         &self,
         party_id: Uuid,
         sender_member_id: Uuid,
-        frame: Vec<u8>,
+        frame: &[u8],
     ) -> Result<(), DomainError> {
-        validate_audio_frame(&frame)?;
-        // Drop audio silently if the sender is muted or deafened.
-        let Some(p) = self
+        validate_audio_frame(frame)?;
+        if !self
             .hub
-            .list_participants(party_id)
-            .into_iter()
-            .find(|p| p.member_id == sender_member_id)
-        else {
-            return Ok(());
-        };
-        if p.muted || p.deafened {
+            .participant_state(party_id, sender_member_id)
+            .is_some_and(|state| !state.muted && !state.deafened)
+        {
             return Ok(());
         }
         self.hub.publish(
             party_id,
             VoicePacket::Audio {
                 sender_member_id,
-                frame,
+                frame: frame.to_vec(),
             },
         );
         Ok(())
@@ -90,8 +106,8 @@ impl VoiceService {
     ) {
         self.hub.publish(
             party_id,
-            VoicePacket::Control {
-                sender_member_id: Some(sender_member_id),
+            VoicePacket::Signal {
+                sender_member_id,
                 target_member_id,
                 payload_json,
             },

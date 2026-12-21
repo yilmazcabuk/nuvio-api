@@ -10,6 +10,7 @@ argon2.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 jsonwebtoken.workspace = true
 nuvio-application = { path = "../application" }
 nuvio-domain = { path = "../domain" }

@@ -19,7 +19,7 @@ nuvio-application = { path = "../application" }
 nuvio-domain = { path = "../domain" }
 nuvio-infrastructure = { path = "../infrastructure" }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 tower.workspace = true
 tower-http.workspace = true

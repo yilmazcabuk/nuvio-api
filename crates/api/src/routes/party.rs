@@ -3,8 +3,6 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
-use nuvio_application::ports::PartyRealtimePublisher;
-use nuvio_domain::party::PartyRealtimeEvent;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -16,6 +14,7 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::extractors::AuthUser;
+use crate::realtime::{initial_presence, party_frame};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -367,7 +366,7 @@ async fn handle_party_ws(
     socket: WebSocket,
 ) {
     let (mut tx, mut incoming) = socket.split();
-    let mut events = state.party_hub.subscribe(party_id);
+    let mut events = state.party_service.subscribe(party_id);
     if state
         .party_service
         .socket_permissions(party_id, user, member_id)
@@ -376,30 +375,23 @@ async fn handle_party_ws(
     {
         return;
     }
-    let presence = state.party_hub.snapshot_presence_json(party_id);
-    let initial = format!(r#"{{"type":"presence","data":{presence}}}"#);
-    if tx.send(Message::Text(initial.into())).await.is_err() {
+    let Ok(initial) = initial_presence(state.party_service.presence(party_id)) else {
+        return;
+    };
+    if tx.send(initial).await.is_err() {
         return;
     }
     let mut tracked = false;
 
     loop {
         tokio::select! {
-            next = events.recv() => {
-                let Ok(event) = next else { break };
-                let removed = event.event == "member_left" &&
-                    serde_json::from_str::<serde_json::Value>(&event.payload_json)
-                        .is_ok_and(|data| data["member_id"] == member_id.to_string());
-                let finished = event.event == "ended" || removed;
+            next = events.next() => {
+                let Some(event) = next else { break };
                 if event.sender_member_id != Some(member_id) {
-                    let text = if event.event == "__presence" {
-                        format!(r#"{{"type":"presence","data":{}}}"#, event.payload_json)
-                    } else {
-                        format!(r#"{{"type":"broadcast","event":"{}","payload":{}}}"#, event.event, event.payload_json)
-                    };
-                    if tx.send(Message::Text(text.into())).await.is_err() { break; }
+                    let Ok(message) = party_frame(&event.payload) else { break };
+                    if tx.send(message).await.is_err() { break; }
                 }
-                if finished { break; }
+                if event.payload.closes_session(member_id) { break; }
             }
             next = incoming.next() => {
                 let text = match next {
@@ -409,19 +401,18 @@ async fn handle_party_ws(
                 };
                 let Ok(frame) = serde_json::from_str::<IncomingWsFrame>(&text) else { continue };
                 let Some(mut payload @ serde_json::Value::Object(_)) = frame.payload else { continue };
-                let Ok(permissions) = state.party_service.socket_permissions(party_id, user, member_id).await else { break };
                 payload["member_id"] = serde_json::json!(member_id);
-                match (frame.frame_type.as_str(), frame.event.as_deref()) {
+                let service = &state.party_service;
+                match (frame.frame_type.as_str(), frame.event) {
                     ("track", _) => {
+                        if service.track_presence(party_id, user, member_id, payload.to_string()).await.is_err() {
+                            break;
+                        }
                         tracked = true;
-                        state.party_hub.track_presence(party_id, member_id, payload.to_string());
                     }
                     ("broadcast", Some(event)) => {
-                        if permissions.can_broadcast(event) {
-                            state.party_hub.publish(party_id, PartyRealtimeEvent {
-                                event: event.to_string(), payload_json: payload.to_string(),
-                                sender_member_id: Some(member_id),
-                            });
+                        if service.broadcast(party_id, user, member_id, event, payload.to_string()).await.is_err() {
+                            break;
                         }
                     }
                     _ => {}
@@ -430,6 +421,6 @@ async fn handle_party_ws(
         }
     }
     if tracked {
-        state.party_hub.untrack_presence(party_id, member_id);
+        state.party_service.untrack_presence(party_id, member_id);
     }
 }

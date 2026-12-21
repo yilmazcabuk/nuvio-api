@@ -5,10 +5,8 @@ use nuvio_application::{
     AuthService, DiscoveryService, HealthService, PartyService, ProfileService, StorageService,
     SyncService, TrackerService, VoiceService,
 };
-use nuvio_infrastructure::{InMemoryPartyHub, InMemoryVoiceHub};
 
-/// Delivery-layer state: holds application use-case services, inbound token
-/// verification port, and real-time Watch Party / Voice Chat hubs.
+/// Delivery state holds only application services and the token verification port.
 #[derive(Clone)]
 pub struct AppState {
     pub auth_service: AuthService,
@@ -17,9 +15,7 @@ pub struct AppState {
     pub sync_service: SyncService,
     pub tracker_service: TrackerService,
     pub party_service: PartyService,
-    pub party_hub: InMemoryPartyHub,
     pub voice_service: VoiceService,
-    pub voice_hub: InMemoryVoiceHub,
     pub health_service: HealthService,
     pub discovery_service: DiscoveryService,
     pub token_service: Arc<dyn TokenService>,

@@ -29,33 +29,31 @@ impl VoiceParticipant {
         })
     }
 
-    pub fn with_state(mut self, muted: bool, deafened: bool, speaking: bool) -> Self {
-        self.muted = muted;
-        self.deafened = deafened;
+    pub fn set_state(&mut self, update: VoiceStateUpdate) {
+        self.muted = update.muted;
+        self.deafened = update.deafened;
         // Deafened or muted participants can never be reported as actively speaking.
-        self.speaking = !muted && !deafened && speaking;
-        self
+        self.speaking = !update.muted && !update.deafened && update.speaking;
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct VoiceStateUpdate {
     pub muted: bool,
     pub deafened: bool,
     pub speaking: bool,
 }
 
-/// Binary or JSON message distributed inside a party's voice room.
+/// Data distributed inside a party's voice room.
 #[derive(Debug, Clone)]
 pub enum VoicePacket {
-    /// Raw audio frame prefixed with the 16-byte sender member UUID.
     Audio {
         sender_member_id: Uuid,
         frame: Vec<u8>,
     },
-    /// JSON control/presence/WebRTC signaling message.
-    Control {
-        sender_member_id: Option<Uuid>,
+    Participants(Vec<VoiceParticipant>),
+    Signal {
+        sender_member_id: Uuid,
         target_member_id: Option<Uuid>,
         payload_json: String,
     },
@@ -79,21 +77,30 @@ mod tests {
 
     #[test]
     fn muted_or_deafened_participant_cannot_be_speaking() {
-        let p = VoiceParticipant::new(Uuid::new_v4(), "  Alice ".into())
-            .unwrap()
-            .with_state(true, false, true);
+        let mut p = VoiceParticipant::new(Uuid::new_v4(), "  Alice ".into()).unwrap();
+        p.set_state(VoiceStateUpdate {
+            muted: true,
+            deafened: false,
+            speaking: true,
+        });
         assert_eq!(p.display_name, "Alice");
         assert!(!p.speaking);
 
-        let p2 = VoiceParticipant::new(Uuid::new_v4(), "".into())
-            .unwrap()
-            .with_state(false, true, true);
+        let mut p2 = VoiceParticipant::new(Uuid::new_v4(), "".into()).unwrap();
+        p2.set_state(VoiceStateUpdate {
+            muted: false,
+            deafened: true,
+            speaking: true,
+        });
         assert_eq!(p2.display_name, "Member");
         assert!(!p2.speaking);
 
-        let p3 = VoiceParticipant::new(Uuid::new_v4(), "Bob".into())
-            .unwrap()
-            .with_state(false, false, true);
+        let mut p3 = VoiceParticipant::new(Uuid::new_v4(), "Bob".into()).unwrap();
+        p3.set_state(VoiceStateUpdate {
+            muted: false,
+            deafened: false,
+            speaking: true,
+        });
         assert!(p3.speaking);
     }
 
