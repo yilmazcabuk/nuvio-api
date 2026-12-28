@@ -9,7 +9,7 @@ use crate::dto::{
     UpsertTrackerSettingsRequestDto, UpsertTrackerTokenRequestDto,
 };
 use crate::error::{ApiError, ErrorBody};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ExpectedProfile};
 use crate::state::AppState;
 
 #[utoipa::path(
@@ -220,11 +220,14 @@ pub async fn get_settings_blob(
     tag = "sync",
     security(("bearer_auth" = [])),
     params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
         ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
         ("platform" = String, Path, description = "Platform identifier (e.g. tv, desktop, mobile, web)"),
     ),
     request_body = SettingsBlobDto,
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 204, description = "Profile settings JSON blob saved"),
         (status = 400, description = "Expected JSON object", body = ErrorBody),
     )
@@ -232,6 +235,7 @@ pub async fn get_settings_blob(
 pub async fn upsert_settings_blob(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path((profile_index, platform)): Path<(i32, String)>,
     Json(req): Json<SettingsBlobDto>,
 ) -> Result<StatusCode, ApiError> {
@@ -242,7 +246,13 @@ pub async fn upsert_settings_blob(
         .map_err(|e| DomainError::Validation(format!("invalid settings json: {e}")))?;
     state
         .tracker_service
-        .upsert_settings_blob(identity.user_id, profile_index, &platform, &serialized)
+        .upsert_settings_blob(
+            identity.user_id,
+            profile_index,
+            expected_id,
+            &platform,
+            &serialized,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

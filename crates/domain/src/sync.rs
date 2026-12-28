@@ -74,6 +74,7 @@ pub struct LibraryItem {
     pub poster: Option<String>,
     pub poster_shape: String,
     pub background: Option<String>,
+    pub logo: Option<String>,
     pub description: Option<String>,
     pub release_info: Option<String>,
     pub imdb_rating: Option<f32>,

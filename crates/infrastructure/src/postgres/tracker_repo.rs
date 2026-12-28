@@ -1,6 +1,8 @@
+use super::profile_repo::{begin_profile_write, WriteScope};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nuvio_application::ports::{MaintenanceRepository, TrackerAndSettingsRepository};
+use nuvio_domain::profile::ProfileWrite;
 use nuvio_domain::tracker::{
     MaintenanceReport, TrackerKind, TrackerSettings, TrackerTokenRecord, TrackerTvLoginSession,
     UpsertTrackerTokenInput,
@@ -318,10 +320,12 @@ impl TrackerAndSettingsRepository for PgTrackerRepository {
     async fn upsert_settings_blob(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         platform: &str,
         settings_json: &str,
     ) -> Result<(), DomainError> {
+        let (mut tx, profile_id) =
+            begin_profile_write(&self.pool, user_id, profile, WriteScope::Own).await?;
         sqlx::query(
             r#"
             INSERT INTO profile_settings_blobs (user_id, profile_id, platform, settings_json)
@@ -336,10 +340,10 @@ impl TrackerAndSettingsRepository for PgTrackerRepository {
         .bind(profile_id)
         .bind(platform)
         .bind(settings_json)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_err)?;
-        Ok(())
+        tx.commit().await.map_err(map_db_err)
     }
 }
 

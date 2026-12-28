@@ -11,7 +11,7 @@ use crate::dto::{
     WatchProgressSnapshotDto, WatchedDeltaDto, WatchedDeltaPageDto, WatchedSnapshotDto,
 };
 use crate::error::{ApiError, ErrorBody};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ExpectedProfile};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -43,9 +43,14 @@ pub async fn overview(
     path = "/v1/sync/profiles/{profile_index}/watch-progress",
     tag = "sync",
     security(("bearer_auth" = [])),
-    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
+        ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
+    ),
     request_body = PushWatchProgressRequestDto,
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 200, description = "Batch watch progress applied", body = SyncPushResponseDto),
         (status = 400, description = "Validation error", body = ErrorBody),
     )
@@ -53,13 +58,14 @@ pub async fn overview(
 pub async fn push_watch_progress(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path(profile_index): Path<i32>,
     Json(req): Json<PushWatchProgressRequestDto>,
 ) -> Result<Json<SyncPushResponseDto>, ApiError> {
     let entries = req.entries.into_iter().map(Into::into).collect();
     let res = state
         .sync_service
-        .push_watch_progress(identity.user_id, profile_index, entries)
+        .push_watch_progress(identity.user_id, profile_index, expected_id, entries)
         .await?;
     Ok(Json(res.into()))
 }
@@ -70,21 +76,25 @@ pub async fn push_watch_progress(
     tag = "sync",
     security(("bearer_auth" = [])),
     params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
         ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
         ("progress_key" = String, Path, description = "Progress key to remove"),
     ),
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 204, description = "Entry removed and delete tombstone emitted"),
     )
 )]
 pub async fn delete_watch_progress(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path((profile_index, progress_key)): Path<(i32, String)>,
 ) -> Result<StatusCode, ApiError> {
     state
         .sync_service
-        .delete_watch_progress(identity.user_id, profile_index, &progress_key)
+        .delete_watch_progress(identity.user_id, profile_index, expected_id, &progress_key)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -165,15 +175,21 @@ pub async fn pull_watch_progress_deltas(
     path = "/v1/sync/profiles/{profile_index}/watched",
     tag = "sync",
     security(("bearer_auth" = [])),
-    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
+        ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
+    ),
     request_body = PushWatchedRequestDto,
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 200, description = "Batch watched items applied", body = SyncPushResponseDto),
     )
 )]
 pub async fn push_watched(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path(profile_index): Path<i32>,
     Json(req): Json<PushWatchedRequestDto>,
 ) -> Result<Json<SyncPushResponseDto>, ApiError> {
@@ -183,6 +199,7 @@ pub async fn push_watched(
         .apply_watched_items(
             identity.user_id,
             profile_index,
+            expected_id,
             nuvio_domain::sync::DeltaOperation::Upsert,
             items,
         )
@@ -195,15 +212,21 @@ pub async fn push_watched(
     path = "/v1/sync/profiles/{profile_index}/watched/delete",
     tag = "sync",
     security(("bearer_auth" = [])),
-    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
+        ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
+    ),
     request_body = PushWatchedRequestDto,
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 200, description = "Batch watched items removed", body = SyncPushResponseDto),
     )
 )]
 pub async fn delete_watched(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path(profile_index): Path<i32>,
     Json(req): Json<PushWatchedRequestDto>,
 ) -> Result<Json<SyncPushResponseDto>, ApiError> {
@@ -213,6 +236,7 @@ pub async fn delete_watched(
         .apply_watched_items(
             identity.user_id,
             profile_index,
+            expected_id,
             nuvio_domain::sync::DeltaOperation::Delete,
             items,
         )
@@ -296,22 +320,28 @@ pub async fn pull_watched_deltas(
     path = "/v1/sync/profiles/{profile_index}/library",
     tag = "sync",
     security(("bearer_auth" = [])),
-    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
+        ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
+    ),
     request_body = PushLibraryRequestDto,
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 200, description = "Batch library items applied", body = SyncPushResponseDto),
     )
 )]
 pub async fn push_library(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path(profile_index): Path<i32>,
     Json(req): Json<PushLibraryRequestDto>,
 ) -> Result<Json<SyncPushResponseDto>, ApiError> {
     let items = req.items.into_iter().map(Into::into).collect();
     let res = state
         .sync_service
-        .push_library_items(identity.user_id, profile_index, items)
+        .push_library_items(identity.user_id, profile_index, expected_id, items)
         .await?;
     Ok(Json(res.into()))
 }
@@ -322,21 +352,25 @@ pub async fn push_library(
     tag = "sync",
     security(("bearer_auth" = [])),
     params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
         ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
         ("content_id" = String, Path, description = "Content ID to remove"),
     ),
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 204, description = "Library item removed and delete tombstone emitted"),
     )
 )]
 pub async fn delete_library_item(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path((profile_index, content_id)): Path<(i32, String)>,
 ) -> Result<StatusCode, ApiError> {
     state
         .sync_service
-        .delete_library_item(identity.user_id, profile_index, &content_id)
+        .delete_library_item(identity.user_id, profile_index, expected_id, &content_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -439,22 +473,28 @@ pub async fn list_addons(
     path = "/v1/sync/profiles/{profile_index}/addons",
     tag = "sync",
     security(("bearer_auth" = [])),
-    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
+        ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
+    ),
     request_body = ReplaceAddonsRequestDto,
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 200, description = "Addons replaced", body = ReplaceCountResponseDto),
     )
 )]
 pub async fn replace_addons(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path(profile_index): Path<i32>,
     Json(req): Json<ReplaceAddonsRequestDto>,
 ) -> Result<Json<ReplaceCountResponseDto>, ApiError> {
     let addons = req.addons.into_iter().map(Into::into).collect();
     let count = state
         .sync_service
-        .replace_addons(identity.user_id, profile_index, addons)
+        .replace_addons(identity.user_id, profile_index, expected_id, addons)
         .await?;
     Ok(Json(ReplaceCountResponseDto { count }))
 }
@@ -486,22 +526,28 @@ pub async fn list_plugins(
     path = "/v1/sync/profiles/{profile_index}/plugins",
     tag = "sync",
     security(("bearer_auth" = [])),
-    params(("profile_index" = i32, Path, description = "Profile slot (1..=6)")),
+    params(
+        ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
+        ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
+    ),
     request_body = ReplacePluginsRequestDto,
     responses(
+        (status = 404, description = "Profile slot missing", body = ErrorBody),
+        (status = 409, description = "Profile identity changed", body = ErrorBody),
         (status = 200, description = "Plugins replaced", body = ReplaceCountResponseDto),
     )
 )]
 pub async fn replace_plugins(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
+    ExpectedProfile(expected_id): ExpectedProfile,
     Path(profile_index): Path<i32>,
     Json(req): Json<ReplacePluginsRequestDto>,
 ) -> Result<Json<ReplaceCountResponseDto>, ApiError> {
     let plugins = req.plugins.into_iter().map(Into::into).collect();
     let count = state
         .sync_service
-        .replace_plugins(identity.user_id, profile_index, plugins)
+        .replace_plugins(identity.user_id, profile_index, expected_id, plugins)
         .await?;
     Ok(Json(ReplaceCountResponseDto { count }))
 }

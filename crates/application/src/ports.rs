@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use nuvio_domain::auth::{
     ActiveSession, AuthenticatedIdentity, NewRefreshSession, TvLoginStatus, User,
 };
+use nuvio_domain::profile::ProfileWrite;
 use nuvio_domain::DomainError;
 use uuid::Uuid;
 
@@ -194,14 +195,14 @@ pub trait SyncRepository: Send + Sync {
     async fn upsert_watch_progress_batch(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         entries: &[nuvio_domain::sync::WatchProgressEntry],
     ) -> Result<nuvio_domain::sync::SyncPushResult, DomainError>;
 
     async fn delete_watch_progress(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         progress_key: &str,
     ) -> Result<Option<i64>, DomainError>;
 
@@ -222,14 +223,14 @@ pub trait SyncRepository: Send + Sync {
     async fn upsert_library_items_batch(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         items: &[nuvio_domain::sync::LibraryItem],
     ) -> Result<nuvio_domain::sync::SyncPushResult, DomainError>;
 
     async fn delete_library_item(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         content_id: &str,
     ) -> Result<Option<i64>, DomainError>;
 
@@ -250,7 +251,7 @@ pub trait SyncRepository: Send + Sync {
     async fn apply_watched_items_batch(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         operation: nuvio_domain::sync::DeltaOperation,
         items: &[nuvio_domain::sync::WatchedItem],
     ) -> Result<nuvio_domain::sync::SyncPushResult, DomainError>;
@@ -278,7 +279,7 @@ pub trait SyncRepository: Send + Sync {
     async fn replace_addons(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         addons: &[nuvio_domain::sync::AddonEntry],
     ) -> Result<usize, DomainError>;
 
@@ -291,7 +292,7 @@ pub trait SyncRepository: Send + Sync {
     async fn replace_plugins(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         plugins: &[nuvio_domain::sync::PluginEntry],
     ) -> Result<usize, DomainError>;
 }
@@ -372,7 +373,7 @@ pub trait TrackerAndSettingsRepository: Send + Sync {
     async fn upsert_settings_blob(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         platform: &str,
         settings_json: &str,
     ) -> Result<(), DomainError>;

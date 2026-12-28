@@ -578,6 +578,7 @@ pub struct LibraryItemDto {
     #[serde(default = "default_poster_shape")]
     pub poster_shape: String,
     pub background: Option<String>,
+    pub logo: Option<String>,
     pub description: Option<String>,
     pub release_info: Option<String>,
     pub imdb_rating: Option<f32>,
@@ -604,6 +605,7 @@ impl From<LibraryItemDto> for nuvio_domain::sync::LibraryItem {
             poster: d.poster,
             poster_shape: d.poster_shape,
             background: d.background,
+            logo: d.logo,
             description: d.description,
             release_info: d.release_info,
             imdb_rating: d.imdb_rating,
@@ -625,6 +627,7 @@ impl From<nuvio_domain::sync::LibraryItem> for LibraryItemDto {
             poster: i.poster,
             poster_shape: i.poster_shape,
             background: i.background,
+            logo: i.logo,
             description: i.description,
             release_info: i.release_info,
             imdb_rating: i.imdb_rating,
@@ -1088,5 +1091,21 @@ impl From<nuvio_domain::voice::VoiceParticipant> for VoiceParticipantDto {
             deafened: p.deafened,
             speaking: p.speaking,
         }
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    #[test]
+    fn library_logo_round_trips_but_remains_optional_for_older_clients() {
+        let raw = serde_json::json!({"content_id":"tt123", "content_type":"movie"});
+        let mut dto: LibraryItemDto = serde_json::from_value(raw).unwrap();
+        assert!(dto.logo.is_none());
+        dto.logo = Some("https://example.invalid/logo.png".into());
+        let item: nuvio_domain::sync::LibraryItem = dto.into();
+        let json = serde_json::to_value(LibraryItemDto::from(item)).unwrap();
+        assert_eq!(json["logo"], "https://example.invalid/logo.png");
     }
 }

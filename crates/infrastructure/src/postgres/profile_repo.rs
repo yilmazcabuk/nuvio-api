@@ -1,10 +1,63 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nuvio_application::ports::ProfileRepository;
-use nuvio_domain::profile::{AvatarCatalogEntry, Profile, UpsertProfileInput};
+use nuvio_domain::profile::{AvatarCatalogEntry, Profile, ProfileWrite, UpsertProfileInput};
 use nuvio_domain::DomainError;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
+
+/// Inherited lists must lock the primary and requesting profiles in slot order.
+pub(super) enum WriteScope {
+    Own,
+    Addons,
+    Plugins,
+}
+
+/// Keep the slot identity stable through the entire write. Locking before allocating
+/// event IDs also prevents a later event becoming visible before an earlier one.
+pub(super) async fn begin_profile_write(
+    pool: &PgPool,
+    user_id: Uuid,
+    profile: ProfileWrite,
+    scope: WriteScope,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32), DomainError> {
+    #[derive(FromRow)]
+    struct Owner {
+        id: Uuid,
+        profile_index: i32,
+        uses_primary_addons: bool,
+        uses_primary_plugins: bool,
+    }
+
+    let mut tx = pool.begin().await.map_err(map_db_err)?;
+    let rows = sqlx::query_as::<_, Owner>(
+        "SELECT id, profile_index, uses_primary_addons, uses_primary_plugins FROM profiles
+         WHERE user_id = $1 AND (profile_index = $2 OR ($3 AND profile_index = 1))
+         ORDER BY profile_index FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(profile.index.value())
+    .bind(!matches!(scope, WriteScope::Own))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_db_err)?;
+
+    let owner = rows
+        .iter()
+        .find(|row| row.profile_index == profile.index.value())
+        .ok_or_else(|| DomainError::NotFound("profile not found".into()))?;
+    profile.check_owner(owner.id)?;
+    let inherited = match scope {
+        WriteScope::Own => false,
+        WriteScope::Addons => owner.uses_primary_addons,
+        WriteScope::Plugins => owner.uses_primary_plugins,
+    };
+    let target = profile.effective_index(inherited);
+    if inherited && !rows.iter().any(|row| row.profile_index == target) {
+        return Err(DomainError::NotFound("primary profile not found".into()));
+    }
+    Ok((tx, target))
+}
 
 #[derive(Debug, Clone, FromRow)]
 struct ProfileRow {
@@ -138,7 +191,10 @@ impl ProfileRepository for PgProfileRepository {
     ) -> Result<Vec<Profile>, DomainError> {
         let mut tx = self.pool.begin().await.map_err(map_db_err)?;
 
-        for item in profiles {
+        // Match the lock order used for inherited add-on and plugin writes.
+        let mut ordered: Vec<_> = profiles.iter().collect();
+        ordered.sort_by_key(|profile| profile.profile_index.value());
+        for item in ordered {
             sqlx::query(
                 r#"
                 INSERT INTO profiles (
@@ -212,6 +268,20 @@ impl ProfileRepository for PgProfileRepository {
     ) -> Result<bool, DomainError> {
         let mut tx = self.pool.begin().await.map_err(map_db_err)?;
 
+        // Delete (and lock) the parent first, before sweeping tables scoped by slot.
+        // A writer already holding this row must commit before the sweep starts.
+        let res = sqlx::query("DELETE FROM profiles WHERE user_id = $1 AND profile_index = $2")
+            .bind(user_id)
+            .bind(profile_index)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+        if res.rows_affected() == 0 {
+            tx.rollback().await.map_err(map_db_err)?;
+            return Ok(false);
+        }
+
         // Table identifiers must be literals. Only the user and profile are bound at runtime.
         macro_rules! profile_deletes {
             ($($table:literal),+ $(,)?) => {
@@ -246,15 +316,8 @@ impl ProfileRepository for PgProfileRepository {
                 .map_err(map_db_err)?;
         }
 
-        let res = sqlx::query("DELETE FROM profiles WHERE user_id = $1 AND profile_index = $2")
-            .bind(user_id)
-            .bind(profile_index)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_db_err)?;
-
         tx.commit().await.map_err(map_db_err)?;
-        Ok(res.rows_affected() > 0)
+        Ok(true)
     }
 
     async fn set_profile_pin(

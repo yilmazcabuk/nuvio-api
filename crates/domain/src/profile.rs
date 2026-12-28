@@ -29,6 +29,37 @@ impl ProfileIndex {
     }
 }
 
+/// A write addresses a slot and, when available, the exact profile that owned it.
+#[derive(Debug, Clone, Copy)]
+pub struct ProfileWrite {
+    pub index: ProfileIndex,
+    pub expected_id: Option<Uuid>,
+}
+
+impl ProfileWrite {
+    pub fn new(index: i32, expected_id: Option<Uuid>) -> Result<Self, DomainError> {
+        Ok(Self {
+            index: ProfileIndex::parse(index)?,
+            expected_id,
+        })
+    }
+
+    pub fn check_owner(self, current_id: Uuid) -> Result<(), DomainError> {
+        if self.expected_id.is_some_and(|id| id != current_id) {
+            return Err(DomainError::Conflict("profile identity changed".into()));
+        }
+        Ok(())
+    }
+
+    pub fn effective_index(self, use_primary: bool) -> i32 {
+        if use_primary {
+            MIN_PROFILE_INDEX
+        } else {
+            self.index.value()
+        }
+    }
+}
+
 /// Validated 4-digit numeric profile PIN.
 #[derive(Debug, Clone)]
 pub struct ProfilePin(String);
@@ -149,6 +180,25 @@ mod tests {
         assert!(ProfileIndex::parse(7).is_err());
         assert!(ProfileIndex::parse(1).unwrap().is_primary());
         assert!(!ProfileIndex::parse(6).unwrap().is_primary());
+    }
+
+    #[test]
+    fn guarded_writes_reject_replaced_profiles_but_legacy_writes_still_work() {
+        let original = Uuid::new_v4();
+        let replacement = Uuid::new_v4();
+        let write = ProfileWrite::new(2, Some(original)).unwrap();
+        assert!(write.check_owner(original).is_ok());
+        assert!(matches!(
+            write.check_owner(replacement),
+            Err(DomainError::Conflict(_))
+        ));
+        assert!(ProfileWrite::new(2, None)
+            .unwrap()
+            .check_owner(replacement)
+            .is_ok());
+        assert!(ProfileWrite::new(0, Some(original)).is_err());
+        assert_eq!(write.effective_index(false), 2);
+        assert_eq!(write.effective_index(true), 1);
     }
 
     #[test]

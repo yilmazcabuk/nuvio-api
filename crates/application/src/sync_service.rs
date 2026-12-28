@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use nuvio_domain::profile::ProfileIndex;
+use nuvio_domain::profile::{ProfileIndex, ProfileWrite};
 use nuvio_domain::sync::{
     clamp_delta_limit, normalize_progress_key, validate_batch_len, AddonEntry, DeltaPage,
     LibraryItem, LibraryItemDelta, PluginEntry, SyncOverview, SyncPushResult, WatchProgressDelta,
@@ -38,24 +38,40 @@ impl SyncService {
         &self,
         user_id: Uuid,
         raw_profile_index: i32,
-        mut entries: Vec<WatchProgressEntry>,
+        expected_id: Option<Uuid>,
+        entries: Vec<WatchProgressEntry>,
     ) -> Result<SyncPushResult, DomainError> {
-        let idx = ProfileIndex::parse(raw_profile_index)?;
+        let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         validate_batch_len(entries.len())?;
 
-        for entry in &mut entries {
+        // A bulk retry may contain the same logical checkpoint several times.
+        // Keep its newest value, preserving first-seen key order for delta readers.
+        let mut by_key = std::collections::HashMap::with_capacity(entries.len());
+        let mut changes: Vec<WatchProgressEntry> = Vec::with_capacity(entries.len());
+        for mut entry in entries {
             if entry.content_id.trim().is_empty() || entry.content_type.trim().is_empty() {
                 return Err(DomainError::Validation(
                     "content_id and content_type are required".into(),
                 ));
             }
-            entry.progress_key = normalize_progress_key(entry);
+            entry.progress_key = normalize_progress_key(&entry);
             entry.position = entry.position.max(0);
             entry.duration = entry.duration.max(0);
+
+            let index = *by_key
+                .entry(entry.progress_key.clone())
+                .or_insert(changes.len());
+            if let Some(existing) = changes.get_mut(index) {
+                if entry.last_watched >= existing.last_watched {
+                    *existing = entry;
+                }
+            } else {
+                changes.push(entry);
+            }
         }
 
         self.sync_repo
-            .upsert_watch_progress_batch(user_id, idx.value(), &entries)
+            .upsert_watch_progress_batch(user_id, profile, &changes)
             .await
     }
 
@@ -63,15 +79,16 @@ impl SyncService {
         &self,
         user_id: Uuid,
         raw_profile_index: i32,
+        expected_id: Option<Uuid>,
         progress_key: &str,
     ) -> Result<Option<i64>, DomainError> {
-        let idx = ProfileIndex::parse(raw_profile_index)?;
+        let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         let key = progress_key.trim();
         if key.is_empty() {
             return Err(DomainError::Validation("progress_key is required".into()));
         }
         self.sync_repo
-            .delete_watch_progress(user_id, idx.value(), key)
+            .delete_watch_progress(user_id, profile, key)
             .await
     }
 
@@ -108,10 +125,11 @@ impl SyncService {
         &self,
         user_id: Uuid,
         raw_profile_index: i32,
+        expected_id: Option<Uuid>,
         operation: nuvio_domain::sync::DeltaOperation,
         items: Vec<WatchedItem>,
     ) -> Result<SyncPushResult, DomainError> {
-        let idx = ProfileIndex::parse(raw_profile_index)?;
+        let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         validate_batch_len(items.len())?;
 
         for item in &items {
@@ -123,7 +141,7 @@ impl SyncService {
         }
 
         self.sync_repo
-            .apply_watched_items_batch(user_id, idx.value(), operation, &items)
+            .apply_watched_items_batch(user_id, profile, operation, &items)
             .await
     }
 
@@ -160,9 +178,10 @@ impl SyncService {
         &self,
         user_id: Uuid,
         raw_profile_index: i32,
+        expected_id: Option<Uuid>,
         items: Vec<LibraryItem>,
     ) -> Result<SyncPushResult, DomainError> {
-        let idx = ProfileIndex::parse(raw_profile_index)?;
+        let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         validate_batch_len(items.len())?;
 
         for item in &items {
@@ -174,7 +193,7 @@ impl SyncService {
         }
 
         self.sync_repo
-            .upsert_library_items_batch(user_id, idx.value(), &items)
+            .upsert_library_items_batch(user_id, profile, &items)
             .await
     }
 
@@ -182,15 +201,16 @@ impl SyncService {
         &self,
         user_id: Uuid,
         raw_profile_index: i32,
+        expected_id: Option<Uuid>,
         content_id: &str,
     ) -> Result<Option<i64>, DomainError> {
-        let idx = ProfileIndex::parse(raw_profile_index)?;
+        let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         let id = content_id.trim();
         if id.is_empty() {
             return Err(DomainError::Validation("content_id is required".into()));
         }
         self.sync_repo
-            .delete_library_item(user_id, idx.value(), id)
+            .delete_library_item(user_id, profile, id)
             .await
     }
 
@@ -238,18 +258,18 @@ impl SyncService {
         &self,
         user_id: Uuid,
         raw_profile_index: i32,
+        expected_id: Option<Uuid>,
         addons: Vec<AddonEntry>,
     ) -> Result<usize, DomainError> {
-        let idx = ProfileIndex::parse(raw_profile_index)?;
+        let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         validate_batch_len(addons.len())?;
         for addon in &addons {
             if addon.url.trim().is_empty() {
                 return Err(DomainError::Validation("addon url cannot be blank".into()));
             }
         }
-        let effective_profile = self.resolve_addon_profile_id(user_id, idx).await?;
         self.sync_repo
-            .replace_addons(user_id, effective_profile, &addons)
+            .replace_addons(user_id, profile, &addons)
             .await
     }
 
@@ -270,18 +290,18 @@ impl SyncService {
         &self,
         user_id: Uuid,
         raw_profile_index: i32,
+        expected_id: Option<Uuid>,
         plugins: Vec<PluginEntry>,
     ) -> Result<usize, DomainError> {
-        let idx = ProfileIndex::parse(raw_profile_index)?;
+        let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         validate_batch_len(plugins.len())?;
         for plugin in &plugins {
             if plugin.url.trim().is_empty() {
                 return Err(DomainError::Validation("plugin url cannot be blank".into()));
             }
         }
-        let effective_profile = self.resolve_plugin_profile_id(user_id, idx).await?;
         self.sync_repo
-            .replace_plugins(user_id, effective_profile, &plugins)
+            .replace_plugins(user_id, profile, &plugins)
             .await
     }
 
@@ -348,7 +368,7 @@ mod tests {
         async fn upsert_watch_progress_batch(
             &self,
             _user_id: Uuid,
-            _profile_id: i32,
+            _: ProfileWrite,
             entries: &[WatchProgressEntry],
         ) -> Result<SyncPushResult, DomainError> {
             let mut evs = self.wp_events.lock().unwrap();
@@ -371,7 +391,7 @@ mod tests {
         async fn delete_watch_progress(
             &self,
             _user_id: Uuid,
-            _profile_id: i32,
+            _: ProfileWrite,
             _progress_key: &str,
         ) -> Result<Option<i64>, DomainError> {
             Ok(None)
@@ -411,7 +431,7 @@ mod tests {
         async fn upsert_library_items_batch(
             &self,
             _: Uuid,
-            _: i32,
+            _: ProfileWrite,
             items: &[LibraryItem],
         ) -> Result<SyncPushResult, DomainError> {
             Ok(SyncPushResult {
@@ -423,7 +443,7 @@ mod tests {
         async fn delete_library_item(
             &self,
             _: Uuid,
-            _: i32,
+            _: ProfileWrite,
             _: &str,
         ) -> Result<Option<i64>, DomainError> {
             Ok(None)
@@ -454,7 +474,7 @@ mod tests {
         async fn apply_watched_items_batch(
             &self,
             _: Uuid,
-            _: i32,
+            _: ProfileWrite,
             _: DeltaOperation,
             items: &[WatchedItem],
         ) -> Result<SyncPushResult, DomainError> {
@@ -503,13 +523,13 @@ mod tests {
         async fn replace_addons(
             &self,
             user_id: Uuid,
-            profile_id: i32,
+            profile: ProfileWrite,
             addons: &[AddonEntry],
         ) -> Result<usize, DomainError> {
             self.addons
                 .lock()
                 .unwrap()
-                .insert((user_id, profile_id), addons.to_vec());
+                .insert((user_id, profile.index.value()), addons.to_vec());
             Ok(addons.len())
         }
 
@@ -520,7 +540,7 @@ mod tests {
         async fn replace_plugins(
             &self,
             _: Uuid,
-            _: i32,
+            _: ProfileWrite,
             plugins: &[PluginEntry],
         ) -> Result<usize, DomainError> {
             Ok(plugins.len())
@@ -623,6 +643,7 @@ mod tests {
             .push_watch_progress(
                 user_id,
                 1,
+                None,
                 vec![
                     WatchProgressEntry {
                         progress_key: "".into(),
@@ -674,6 +695,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coalesces_duplicate_progress_keys_after_normalization() {
+        let user_id = Uuid::new_v4();
+        let svc = SyncService::new(
+            Arc::new(InMemorySyncRepo::default()),
+            Arc::new(StubProfiles {
+                profile_2_inherits_addons: false,
+            }),
+        );
+        let checkpoint = |key: &str, position, last_watched| WatchProgressEntry {
+            progress_key: key.into(),
+            content_id: "tt001".into(),
+            content_type: "movie".into(),
+            video_id: "tt001".into(),
+            season: None,
+            episode: None,
+            position,
+            duration: 1800000,
+            last_watched,
+        };
+        let result = svc
+            .push_watch_progress(
+                user_id,
+                1,
+                None,
+                vec![
+                    checkpoint("", 90000, 2000),
+                    checkpoint(" tt001 ", 15000, 1000),
+                    checkpoint("tt001", 10000, 3000),
+                    checkpoint("tt001", 90000, 2000),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.applied, 1);
+        let page = svc
+            .pull_watch_progress_deltas(user_id, 1, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].entry.position, 10000);
+        assert_eq!(page.events[0].entry.last_watched, 3000);
+    }
+
+    #[tokio::test]
     async fn secondary_profile_inherits_primary_addons() {
         let user_id = Uuid::new_v4();
         let svc = SyncService::new(
@@ -686,6 +751,7 @@ mod tests {
         svc.replace_addons(
             user_id,
             1,
+            None,
             vec![AddonEntry {
                 url: "https://addon.example.com/manifest.json".into(),
                 name: Some("Example".into()),
@@ -721,11 +787,17 @@ mod tests {
         };
         for op in [DeltaOperation::Upsert, DeltaOperation::Delete] {
             assert!(svc
-                .apply_watched_items(user, 0, op, vec![mark.clone()])
+                .apply_watched_items(user, 0, None, op, vec![mark.clone()])
                 .await
                 .is_err());
             assert!(svc
-                .apply_watched_items(user, 1, op, vec![mark.clone(); MAX_SYNC_BATCH_SIZE + 1])
+                .apply_watched_items(
+                    user,
+                    1,
+                    None,
+                    op,
+                    vec![mark.clone(); MAX_SYNC_BATCH_SIZE + 1]
+                )
                 .await
                 .is_err());
             let invalid = WatchedItem {
@@ -733,11 +805,11 @@ mod tests {
                 ..mark.clone()
             };
             assert!(svc
-                .apply_watched_items(user, 1, op, vec![invalid])
+                .apply_watched_items(user, 1, None, op, vec![invalid])
                 .await
                 .is_err());
             assert_eq!(
-                svc.apply_watched_items(user, 1, op, vec![mark.clone()])
+                svc.apply_watched_items(user, 1, None, op, vec![mark.clone()])
                     .await
                     .unwrap()
                     .applied,
@@ -763,6 +835,7 @@ mod tests {
                 poster: None,
                 poster_shape: "POSTER".into(),
                 background: None,
+                logo: None,
                 description: None,
                 release_info: None,
                 imdb_rating: None,
@@ -775,7 +848,7 @@ mod tests {
             .collect();
 
         assert!(matches!(
-            svc.push_library_items(user_id, 1, items).await,
+            svc.push_library_items(user_id, 1, None, items).await,
             Err(DomainError::Validation(_))
         ));
     }

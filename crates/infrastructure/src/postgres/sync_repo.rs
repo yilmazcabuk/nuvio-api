@@ -1,13 +1,15 @@
+use super::profile_repo::{begin_profile_write, WriteScope};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nuvio_application::ports::SyncRepository;
+use nuvio_domain::profile::ProfileWrite;
 use nuvio_domain::sync::{
     AddonEntry, DeltaOperation, DeltaPage, LibraryItem, LibraryItemDelta, PluginEntry,
     ProfileSyncCursor, SyncPushResult, WatchProgressDelta, WatchProgressEntry, WatchedItem,
     WatchedItemDelta,
 };
 use nuvio_domain::DomainError;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -18,6 +20,14 @@ pub struct PgSyncRepository {
 impl PgSyncRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    // The rows and the event watermark must reflect the same committed snapshot.
+    async fn snapshot(&self) -> Result<Transaction<'static, Postgres>, DomainError> {
+        self.pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(map_db_err)
     }
 }
 
@@ -78,17 +88,9 @@ impl SyncRepository for PgSyncRepository {
     async fn upsert_watch_progress_batch(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         entries: &[WatchProgressEntry],
     ) -> Result<SyncPushResult, DomainError> {
-        if entries.is_empty() {
-            let latest = self.latest_wp_event_id(user_id, profile_id).await?;
-            return Ok(SyncPushResult {
-                applied: 0,
-                latest_event_id: latest,
-            });
-        }
-
         let mut keys = Vec::with_capacity(entries.len());
         let mut content_ids = Vec::with_capacity(entries.len());
         let mut content_types = Vec::with_capacity(entries.len());
@@ -111,62 +113,51 @@ impl SyncRepository for PgSyncRepository {
             last_watcheds.push(e.last_watched);
         }
 
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO watch_progress (
-                user_id, profile_id, progress_key, content_id, content_type,
-                video_id, season, episode, position, duration, last_watched
-            )
-            SELECT
-                $1, $2, u.progress_key, u.content_id, u.content_type,
-                u.video_id, u.season, u.episode, u.position, u.duration, u.last_watched
-            FROM UNNEST(
-                $3::text[], $4::text[], $5::text[], $6::text[],
-                $7::int4[], $8::int4[], $9::int8[], $10::int8[], $11::int8[]
-            ) AS u(progress_key, content_id, content_type, video_id, season, episode, position, duration, last_watched)
-            ON CONFLICT (user_id, profile_id, progress_key)
-            DO UPDATE SET
-                content_id = EXCLUDED.content_id,
-                content_type = EXCLUDED.content_type,
-                video_id = EXCLUDED.video_id,
-                season = EXCLUDED.season,
-                episode = EXCLUDED.episode,
-                position = EXCLUDED.position,
-                duration = EXCLUDED.duration,
-                last_watched = GREATEST(watch_progress.last_watched, EXCLUDED.last_watched),
-                updated_at = NOW()
-            "#,
-        )
-        .bind(user_id)
-        .bind(profile_id)
-        .bind(&keys)
-        .bind(&content_ids)
-        .bind(&content_types)
-        .bind(&video_ids)
-        .bind(&seasons)
-        .bind(&episodes)
-        .bind(&positions)
-        .bind(&durations)
-        .bind(&last_watcheds)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
+        let (mut tx, profile_id) =
+            begin_profile_write(&self.pool, user_id, profile, WriteScope::Own).await?;
 
         let event_ids = sqlx::query_scalar::<_, i64>(
             r#"
+            WITH changes AS (
+                INSERT INTO watch_progress (
+                    user_id, profile_id, progress_key, content_id, content_type,
+                    video_id, season, episode, position, duration, last_watched
+                )
+                SELECT
+                    $1, $2, u.progress_key, u.content_id, u.content_type,
+                    u.video_id, u.season, u.episode, u.position, u.duration, u.last_watched
+                FROM UNNEST(
+                    $3::text[], $4::text[], $5::text[], $6::text[],
+                    $7::int4[], $8::int4[], $9::int8[], $10::int8[], $11::int8[]
+                ) AS u(progress_key, content_id, content_type, video_id, season, episode, position, duration, last_watched)
+                ON CONFLICT (user_id, profile_id, progress_key)
+                DO UPDATE SET
+                    content_id = EXCLUDED.content_id,
+                    content_type = EXCLUDED.content_type,
+                    video_id = EXCLUDED.video_id,
+                    season = EXCLUDED.season,
+                    episode = EXCLUDED.episode,
+                    position = EXCLUDED.position,
+                    duration = EXCLUDED.duration,
+                    last_watched = EXCLUDED.last_watched,
+                    updated_at = NOW()
+                WHERE watch_progress.last_watched <= EXCLUDED.last_watched
+                  AND (watch_progress.content_id, watch_progress.content_type, watch_progress.video_id,
+                       watch_progress.season, watch_progress.episode, watch_progress.position,
+                       watch_progress.duration, watch_progress.last_watched)
+                      IS DISTINCT FROM
+                      (EXCLUDED.content_id, EXCLUDED.content_type, EXCLUDED.video_id,
+                       EXCLUDED.season, EXCLUDED.episode, EXCLUDED.position,
+                       EXCLUDED.duration, EXCLUDED.last_watched)
+                RETURNING *
+            )
             INSERT INTO watch_progress_events (
                 user_id, profile_id, operation, progress_key, content_id, content_type,
                 video_id, season, episode, position, duration, last_watched
             )
-            SELECT
-                $1, $2, 'upsert', u.progress_key, u.content_id, u.content_type,
-                u.video_id, u.season, u.episode, u.position, u.duration, u.last_watched
-            FROM UNNEST(
-                $3::text[], $4::text[], $5::text[], $6::text[],
-                $7::int4[], $8::int4[], $9::int8[], $10::int8[], $11::int8[]
-            ) AS u(progress_key, content_id, content_type, video_id, season, episode, position, duration, last_watched)
+            SELECT user_id, profile_id, 'upsert', progress_key, content_id, content_type,
+                   video_id, season, episode, position, duration, last_watched
+            FROM changes
             RETURNING event_id
             "#,
         )
@@ -185,18 +176,21 @@ impl SyncRepository for PgSyncRepository {
         .await
         .map_err(map_db_err)?;
 
+        let latest_event_id = match event_ids.iter().max() {
+            Some(id) => *id,
+            None => Self::latest_wp_event_id(&mut tx, user_id, profile_id).await?,
+        };
         tx.commit().await.map_err(map_db_err)?;
-
         Ok(SyncPushResult {
-            applied: entries.len(),
-            latest_event_id: event_ids.into_iter().max().unwrap_or(0),
+            applied: event_ids.len(),
+            latest_event_id,
         })
     }
 
     async fn delete_watch_progress(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         progress_key: &str,
     ) -> Result<Option<i64>, DomainError> {
         #[derive(FromRow)]
@@ -208,7 +202,8 @@ impl SyncRepository for PgSyncRepository {
             episode: Option<i32>,
         }
 
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let (mut tx, profile_id) =
+            begin_profile_write(&self.pool, user_id, profile, WriteScope::Own).await?;
 
         let deleted = sqlx::query_as::<_, DeletedRow>(
             r#"
@@ -273,6 +268,7 @@ impl SyncRepository for PgSyncRepository {
             last_watched: i64,
         }
 
+        let mut tx = self.snapshot().await?;
         let rows = sqlx::query_as::<_, Row>(
             r#"
             SELECT progress_key, content_id, content_type, video_id,
@@ -284,11 +280,12 @@ impl SyncRepository for PgSyncRepository {
         )
         .bind(user_id)
         .bind(profile_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_db_err)?;
+        let cursor = Self::latest_wp_event_id(&mut tx, user_id, profile_id).await?;
+        tx.commit().await.map_err(map_db_err)?;
 
-        let cursor = self.latest_wp_event_id(user_id, profile_id).await?;
         let entries = rows
             .into_iter()
             .map(|r| WatchProgressEntry {
@@ -385,19 +382,16 @@ impl SyncRepository for PgSyncRepository {
     async fn upsert_library_items_batch(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         items: &[LibraryItem],
     ) -> Result<SyncPushResult, DomainError> {
-        if items.is_empty() {
-            let latest = self.latest_library_event_id(user_id, profile_id).await?;
-            return Ok(SyncPushResult {
-                applied: 0,
-                latest_event_id: latest,
-            });
-        }
-
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
-        let mut latest_event_id = 0i64;
+        let (mut tx, profile_id) =
+            begin_profile_write(&self.pool, user_id, profile, WriteScope::Own).await?;
+        let mut latest_event_id = if items.is_empty() {
+            Self::latest_library_event_id(&mut tx, user_id, profile_id).await?
+        } else {
+            0
+        };
 
         for item in items {
             sqlx::query(
@@ -405,14 +399,15 @@ impl SyncRepository for PgSyncRepository {
                 INSERT INTO library_items (
                     user_id, profile_id, content_id, content_type, name,
                     poster, poster_shape, background, description, release_info,
-                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at
+                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at, logo
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                 ON CONFLICT (user_id, profile_id, content_id)
                 DO UPDATE SET
                     content_type = EXCLUDED.content_type,
                     name = EXCLUDED.name,
                     poster = EXCLUDED.poster,
+                    logo = COALESCE(EXCLUDED.logo, library_items.logo),
                     poster_shape = EXCLUDED.poster_shape,
                     background = EXCLUDED.background,
                     description = EXCLUDED.description,
@@ -444,6 +439,7 @@ impl SyncRepository for PgSyncRepository {
             .bind(item.added_at)
             .bind(&item.status)
             .bind(item.status_updated_at)
+            .bind(&item.logo)
             .execute(&mut *tx)
             .await
             .map_err(map_db_err)?;
@@ -453,11 +449,11 @@ impl SyncRepository for PgSyncRepository {
                 INSERT INTO library_item_events (
                     user_id, profile_id, operation, content_id, content_type, name,
                     poster, poster_shape, background, description, release_info,
-                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at
+                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at, logo
                 )
                 SELECT user_id, profile_id, 'upsert', content_id, content_type, name,
                     poster, poster_shape, background, description, release_info,
-                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at
+                    imdb_rating, genres, addon_base_url, added_at, status, status_updated_at, logo
                 FROM library_items WHERE user_id=$1 AND profile_id=$2 AND content_id=$3
                 RETURNING event_id
                 "#,
@@ -483,10 +479,11 @@ impl SyncRepository for PgSyncRepository {
     async fn delete_library_item(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         content_id: &str,
     ) -> Result<Option<i64>, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let (mut tx, profile_id) =
+            begin_profile_write(&self.pool, user_id, profile, WriteScope::Own).await?;
 
         let content_type = sqlx::query_scalar::<_, String>(
             r#"
@@ -529,21 +526,14 @@ impl SyncRepository for PgSyncRepository {
     async fn apply_watched_items_batch(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         operation: DeltaOperation,
         items: &[WatchedItem],
     ) -> Result<SyncPushResult, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
-        // Serialize writers so a later cursor cannot become visible before an earlier event.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), $2)")
-            .bind(user_id.to_string())
-            .bind(profile_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_db_err)?;
-        let mut latest_event_id = sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(event_id),0) FROM watched_item_events WHERE user_id=$1 AND profile_id=$2"
-        ).bind(user_id).bind(profile_id).fetch_one(&mut *tx).await.map_err(map_db_err)?;
+        let (mut tx, profile_id) =
+            begin_profile_write(&self.pool, user_id, profile, WriteScope::Own).await?;
+        let mut latest_event_id =
+            Self::latest_watched_event_id(&mut tx, user_id, profile_id).await?;
         let mut applied = 0;
         for item in items {
             let statement = match operation {
@@ -613,7 +603,7 @@ impl SyncRepository for PgSyncRepository {
             watched_at: i64,
         }
 
-        let cursor = self.latest_watched_event_id(user_id, profile_id).await?;
+        let mut tx = self.snapshot().await?;
         let rows = sqlx::query_as::<_, Row>(
             r#"
             SELECT content_id, content_type, title, season, episode, watched_at
@@ -624,9 +614,11 @@ impl SyncRepository for PgSyncRepository {
         )
         .bind(user_id)
         .bind(profile_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_db_err)?;
+        let cursor = Self::latest_watched_event_id(&mut tx, user_id, profile_id).await?;
+        tx.commit().await.map_err(map_db_err)?;
 
         let items = rows
             .into_iter()
@@ -724,6 +716,7 @@ impl SyncRepository for PgSyncRepository {
             poster: Option<String>,
             poster_shape: String,
             background: Option<String>,
+            logo: Option<String>,
             description: Option<String>,
             release_info: Option<String>,
             imdb_rating: Option<f32>,
@@ -734,10 +727,11 @@ impl SyncRepository for PgSyncRepository {
             status_updated_at: i64,
         }
 
+        let mut tx = self.snapshot().await?;
         let rows = sqlx::query_as::<_, Row>(
             r#"
             SELECT content_id, content_type, name, poster, poster_shape, background,
-                   description, release_info, imdb_rating, genres, addon_base_url, added_at, status, status_updated_at
+                   description, release_info, imdb_rating, genres, addon_base_url, added_at, status, status_updated_at, logo
             FROM library_items
             WHERE user_id = $1 AND profile_id = $2
             ORDER BY added_at DESC
@@ -745,11 +739,12 @@ impl SyncRepository for PgSyncRepository {
         )
         .bind(user_id)
         .bind(profile_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_db_err)?;
+        let cursor = Self::latest_library_event_id(&mut tx, user_id, profile_id).await?;
+        tx.commit().await.map_err(map_db_err)?;
 
-        let cursor = self.latest_library_event_id(user_id, profile_id).await?;
         let items = rows
             .into_iter()
             .map(|r| LibraryItem {
@@ -759,6 +754,7 @@ impl SyncRepository for PgSyncRepository {
                 poster: r.poster,
                 poster_shape: r.poster_shape,
                 background: r.background,
+                logo: r.logo,
                 description: r.description,
                 release_info: r.release_info,
                 imdb_rating: r.imdb_rating,
@@ -790,6 +786,7 @@ impl SyncRepository for PgSyncRepository {
             poster: Option<String>,
             poster_shape: String,
             background: Option<String>,
+            logo: Option<String>,
             description: Option<String>,
             release_info: Option<String>,
             imdb_rating: Option<f32>,
@@ -805,7 +802,7 @@ impl SyncRepository for PgSyncRepository {
             r#"
             SELECT event_id, operation, content_id, content_type, name, poster, poster_shape,
                    background, description, release_info, imdb_rating, genres, addon_base_url,
-                   added_at, status, status_updated_at, created_at
+                   added_at, status, status_updated_at, logo, created_at
             FROM library_item_events
             WHERE user_id = $1 AND profile_id = $2 AND event_id > $3
             ORDER BY event_id ASC
@@ -839,6 +836,7 @@ impl SyncRepository for PgSyncRepository {
                     poster: r.poster,
                     poster_shape: r.poster_shape,
                     background: r.background,
+                    logo: r.logo,
                     description: r.description,
                     release_info: r.release_info,
                     imdb_rating: r.imdb_rating,
@@ -900,10 +898,11 @@ impl SyncRepository for PgSyncRepository {
     async fn replace_addons(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         addons: &[AddonEntry],
     ) -> Result<usize, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let (mut tx, profile_id) =
+            begin_profile_write(&self.pool, user_id, profile, WriteScope::Addons).await?;
 
         sqlx::query("DELETE FROM addons WHERE user_id = $1 AND profile_id = $2")
             .bind(user_id)
@@ -985,10 +984,11 @@ impl SyncRepository for PgSyncRepository {
     async fn replace_plugins(
         &self,
         user_id: Uuid,
-        profile_id: i32,
+        profile: ProfileWrite,
         plugins: &[PluginEntry],
     ) -> Result<usize, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let (mut tx, profile_id) =
+            begin_profile_write(&self.pool, user_id, profile, WriteScope::Plugins).await?;
 
         sqlx::query("DELETE FROM plugins WHERE user_id = $1 AND profile_id = $2")
             .bind(user_id)
@@ -1032,19 +1032,23 @@ impl SyncRepository for PgSyncRepository {
 }
 
 impl PgSyncRepository {
-    async fn latest_wp_event_id(&self, user_id: Uuid, profile_id: i32) -> Result<i64, DomainError> {
+    async fn latest_wp_event_id(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        profile_id: i32,
+    ) -> Result<i64, DomainError> {
         sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(event_id), 0) FROM watch_progress_events WHERE user_id = $1 AND profile_id = $2",
         )
         .bind(user_id)
         .bind(profile_id)
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await
         .map_err(map_db_err)
     }
 
     async fn latest_watched_event_id(
-        &self,
+        conn: &mut PgConnection,
         user_id: Uuid,
         profile_id: i32,
     ) -> Result<i64, DomainError> {
@@ -1053,13 +1057,13 @@ impl PgSyncRepository {
         )
         .bind(user_id)
         .bind(profile_id)
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await
         .map_err(map_db_err)
     }
 
     async fn latest_library_event_id(
-        &self,
+        conn: &mut PgConnection,
         user_id: Uuid,
         profile_id: i32,
     ) -> Result<i64, DomainError> {
@@ -1068,7 +1072,7 @@ impl PgSyncRepository {
         )
         .bind(user_id)
         .bind(profile_id)
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await
         .map_err(map_db_err)
     }

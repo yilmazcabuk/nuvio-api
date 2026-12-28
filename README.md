@@ -45,3 +45,29 @@ cargo run --bin nuvio-api
 Run `cargo test -p nuvio-http --locked` to test the HTTP adapter without building
 the PostgreSQL adapter. The workspace tests use a lazy connection pool and run
 without a live PostgreSQL instance.
+
+### PostgreSQL sync tests
+
+The [sync regression tests](crates/infrastructure/tests/sync_postgres.rs) use a separate
+database named `nuvio_sync_test`. Create it on a disposable PostgreSQL 17 instance and
+set `NUVIO_TEST_DATABASE_URL` to its connection URL. The tests apply migrations and
+insert synthetic users. Discard the instance after testing.
+
+```sh
+cargo test --workspace --locked -- --include-ignored
+```
+
+### Syncing a reusable profile slot
+
+When queuing edits, keep both `profile_index` and the profile's `id` from
+`GET /v1/profiles`. Send the original UUID as `X-Nuvio-Profile-Id` on writes to
+`/v1/sync/profiles/{profile_index}/…`. For inherited add-ons and plugins use the
+UUID of the profile in the request path. A missing profile returns HTTP 404 and a
+reassigned slot returns HTTP 409. Reload the directory and keep queued edits
+separate from the replacement profile. Clients omitting this optional header
+can write to existing slots, but cannot detect a replacement by index alone.
+
+A progress batch accepts at most 500 input rows. The newest `last_watched` wins
+per logical key, including backward seeks. Older checkpoints and exact retries
+do not emit events. Snapshot rows and cursors share a database snapshot.
+Library items and events preserve `logo` when an older client omits it.

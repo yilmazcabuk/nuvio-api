@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use nuvio_domain::profile::ProfileIndex;
+use nuvio_domain::profile::{ProfileIndex, ProfileWrite};
 use nuvio_domain::tracker::{
     TrackerKind, TrackerSettings, TrackerTokenRecord, UpsertTrackerTokenInput,
 };
@@ -205,13 +205,14 @@ impl TrackerService {
         &self,
         user_id: Uuid,
         raw_profile_index: i32,
+        expected_id: Option<Uuid>,
         platform: &str,
         settings_json: &str,
     ) -> Result<(), DomainError> {
-        let idx = ProfileIndex::parse(raw_profile_index)?;
+        let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         let normalized_platform = validate_platform(platform)?;
         self.repo
-            .upsert_settings_blob(user_id, idx.value(), &normalized_platform, settings_json)
+            .upsert_settings_blob(user_id, profile, &normalized_platform, settings_json)
             .await
     }
 }
@@ -337,7 +338,7 @@ mod tests {
         async fn upsert_settings_blob(
             &self,
             _: Uuid,
-            _: i32,
+            _: ProfileWrite,
             _: &str,
             _: &str,
         ) -> Result<(), DomainError> {
