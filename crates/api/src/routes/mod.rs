@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod discovery;
 pub mod health;
+pub mod pairing;
 pub mod party;
 pub mod profiles;
 pub mod storage;

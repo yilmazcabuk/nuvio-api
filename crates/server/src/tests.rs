@@ -86,6 +86,59 @@ async fn openapi_spec_includes_all_domains() {
 }
 
 #[tokio::test]
+async fn browser_pairing_requires_confirmation_and_only_reflects_formatted_codes() {
+    for (input, expected) in [("abcd-2345", "ABCD-2345"), ("%22%3E%3Cscript%3E", "")] {
+        let response = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/tv-login?code={input}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["x-frame-options"], "DENY");
+        let html = String::from_utf8(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(&format!("name=\"code\" value=\"{expected}\"")));
+        assert!(!html.contains("<script>"));
+    }
+    let response = test_app()
+        .oneshot(
+            Request::post("/tv-login")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "code=ABCD-2345&email=test%40example.com&password=private-value",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let html = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!html.contains("private-value"));
+}
+
+#[tokio::test]
 async fn protected_route_requires_bearer_token() {
     let app = test_app();
     let response = app

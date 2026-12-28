@@ -232,6 +232,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(routes::health::health_check))
         .route("/v1/health", get(routes::health::health_check))
         // Auth & Sessions
+        .route(
+            "/tv-login",
+            get(routes::pairing::show).post(routes::pairing::approve),
+        )
         .route("/v1/auth/signup", post(routes::auth::signup))
         .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/auth/refresh", post(routes::auth::refresh))

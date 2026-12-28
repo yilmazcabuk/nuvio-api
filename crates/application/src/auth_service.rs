@@ -80,7 +80,12 @@ impl AuthService {
     }
 
     pub async fn login(&self, cmd: LoginCommand) -> Result<AuthTokens, DomainError> {
-        let email = Email::parse(&cmd.email)?;
+        let user = self.authenticate(&cmd.email, cmd.password).await?;
+        self.issue_session(&user, cmd.device, cmd.user_agent).await
+    }
+
+    async fn authenticate(&self, email: &str, password: String) -> Result<User, DomainError> {
+        let email = Email::parse(email)?;
         let user = self
             .repo
             .find_user_by_email(email.as_str())
@@ -93,7 +98,7 @@ impl AuthService {
 
         let valid = self
             .hasher
-            .verify_password(cmd.password, user.password_hash.clone())
+            .verify_password(password, user.password_hash.clone())
             .await?;
         if !valid {
             return Err(DomainError::Unauthorized(
@@ -101,7 +106,18 @@ impl AuthService {
             ));
         }
 
-        self.issue_session(&user, cmd.device, cmd.user_agent).await
+        Ok(user)
+    }
+
+    /// Only the device with the original nonce receives a session.
+    pub async fn approve_tv_login_with_password(
+        &self,
+        email: &str,
+        password: String,
+        code: &str,
+    ) -> Result<(), DomainError> {
+        let user = self.authenticate(email, password).await?;
+        self.approve_tv_login(user.id, code).await
     }
 
     pub async fn refresh(&self, raw_refresh_token: &str) -> Result<AuthTokens, DomainError> {
@@ -591,6 +607,43 @@ mod tests {
             })
             .await;
         assert!(matches!(res, Err(DomainError::Forbidden(_))));
+    }
+
+    #[tokio::test]
+    async fn browser_pairing_requires_valid_credentials_and_a_pending_code() {
+        let svc = make_service(true);
+        let email = "browser@example.com";
+        svc.signup(SignupCommand {
+            email: email.into(),
+            password: "password123".into(),
+            device: DeviceMetadata::default(),
+            user_agent: None,
+        })
+        .await
+        .unwrap();
+        let challenge = svc.start_tv_login(None).await.unwrap();
+        assert!(matches!(
+            svc.approve_tv_login_with_password(email, "wrong-password".into(), &challenge.code)
+                .await,
+            Err(DomainError::Unauthorized(_))
+        ));
+        assert_eq!(
+            svc.poll_tv_login(&challenge.code, &challenge.device_nonce)
+                .await
+                .unwrap()
+                .status,
+            "pending"
+        );
+        svc.approve_tv_login_with_password(email, "password123".into(), &challenge.code)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.poll_tv_login(&challenge.code, &challenge.device_nonce)
+                .await
+                .unwrap()
+                .status,
+            "approved"
+        );
     }
 
     #[tokio::test]

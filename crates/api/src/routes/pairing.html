@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Link a device · Nuvio</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: #0f1118; color: #f4f6ff; font: 1rem/1.45 system-ui, sans-serif; color-scheme: dark }
+    main { width: min(100%, 28rem); padding: 1.5rem; margin: 6vh auto }
+    strong { color: #a9bcff; letter-spacing: .14em }
+    h1 { margin-bottom: .5rem; font-size: 1.85rem }
+    p { color: #c0c7db }
+    [role=status]:not(:empty) { background: #242f4d; padding: 1rem; border-radius: .6rem }
+    label { display: block; margin-top: 1rem }
+    input:not([type=checkbox]), button { display: block; width: 100%; margin-top: .35rem; font: inherit;
+      border: 1px solid #515870; background: #1c202e; border-radius: .6rem; padding: .72rem }
+    input[name=code] { font: bold 1.3rem monospace; letter-spacing: .15em; text-transform: uppercase }
+    input[type=checkbox] { accent-color: #a9bcff; width: 1.15rem; height: 1.15rem; vertical-align: middle }
+    button { margin-top: 1.5rem; cursor: pointer; background: #a9bcff; color: #10182c; font-weight: 650 }
+    :focus-visible { outline: 3px solid #acc3ff; outline-offset: 2px }
+  </style>
+</head>
+<body>
+  <main>
+    <strong>NUVIO</strong>
+    <h1>Link a device</h1>
+    <p role="status">{{message}}</p>
+    {{form}}
+  </main>
+</body>
+</html>
