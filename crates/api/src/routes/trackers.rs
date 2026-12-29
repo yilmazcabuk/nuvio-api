@@ -1,5 +1,7 @@
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::header::{ETAG, IF_MATCH};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use nuvio_application::TrackerTvExchangeCommand;
 use nuvio_domain::DomainError;
@@ -197,21 +199,46 @@ pub async fn exchange_tracker_tv_login(
         ("platform" = String, Path, description = "Platform identifier (e.g. tv, desktop, mobile, web)"),
     ),
     responses(
-        (status = 200, description = "Profile settings JSON blob", body = SettingsBlobDto),
+        (status = 200, description = "Profile settings JSON blob", body = SettingsBlobDto,
+            headers(("ETag" = String, description = "Strong settings revision. Send unchanged as If-Match on PUT."))),
     )
 )]
 pub async fn get_settings_blob(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
     Path((profile_index, platform)): Path<(i32, String)>,
-) -> Result<Json<SettingsBlobDto>, ApiError> {
-    let raw = state
+) -> Result<Response, ApiError> {
+    let blob = state
         .tracker_service
         .get_settings_blob(identity.user_id, profile_index, &platform)
         .await?;
-    let settings: serde_json::Value = serde_json::from_str(&raw)
+    let settings: serde_json::Value = serde_json::from_str(&blob.json)
         .map_err(|_| DomainError::Internal("corrupted settings json".into()))?;
-    Ok(Json(SettingsBlobDto { settings }))
+    let tag = format!("\"nuvio-settings-{}\"", blob.revision);
+    Ok(([(ETAG, tag)], Json(SettingsBlobDto { settings })).into_response())
+}
+
+fn expected_revision(headers: &HeaderMap) -> Result<Option<&str>, DomainError> {
+    let mut values = headers.get_all(IF_MATCH).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let revision = value
+        .to_str()
+        .ok()
+        .and_then(|tag| tag.strip_prefix("\"nuvio-settings-"))
+        .and_then(|tag| tag.strip_suffix('"'))
+        .filter(|revision| {
+            values.next().is_none()
+                && revision.len() == 64
+                && revision
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| {
+            DomainError::Validation("expected one strong settings ETag in If-Match".into())
+        })?;
+    Ok(Some(revision))
 }
 
 #[utoipa::path(
@@ -221,6 +248,7 @@ pub async fn get_settings_blob(
     security(("bearer_auth" = [])),
     params(
         ("X-Nuvio-Profile-Id" = Option<String>, Header, description = "Original profile UUID for this edit"),
+        ("If-Match" = Option<String>, Header, description = "One strong ETag from the most recent settings GET. Omit for unconditional replacement."),
         ("profile_index" = i32, Path, description = "Profile slot (1..=6)"),
         ("platform" = String, Path, description = "Platform identifier (e.g. tv, desktop, mobile, web)"),
     ),
@@ -228,8 +256,9 @@ pub async fn get_settings_blob(
     responses(
         (status = 404, description = "Profile slot missing", body = ErrorBody),
         (status = 409, description = "Profile identity changed", body = ErrorBody),
+        (status = 412, description = "Settings changed since GET. Read and merge again.", body = ErrorBody),
         (status = 204, description = "Profile settings JSON blob saved"),
-        (status = 400, description = "Expected JSON object", body = ErrorBody),
+        (status = 400, description = "Invalid precondition or settings object", body = ErrorBody),
     )
 )]
 pub async fn upsert_settings_blob(
@@ -237,8 +266,10 @@ pub async fn upsert_settings_blob(
     AuthUser(identity): AuthUser,
     ExpectedProfile(expected_id): ExpectedProfile,
     Path((profile_index, platform)): Path<(i32, String)>,
+    headers: HeaderMap,
     Json(req): Json<SettingsBlobDto>,
 ) -> Result<StatusCode, ApiError> {
+    let revision = expected_revision(&headers)?;
     if !req.settings.is_object() {
         return Err(DomainError::Validation("settings must be a JSON object".into()).into());
     }
@@ -252,7 +283,61 @@ pub async fn upsert_settings_blob(
             expected_id,
             &platform,
             &serialized,
+            revision,
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_precondition_accepts_only_one_strong_revision() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(expected_revision(&headers).unwrap(), None);
+        let revision = "ab01234f".repeat(8);
+        let tag = format!("\"nuvio-settings-{revision}\"");
+        headers.insert(IF_MATCH, tag.parse().unwrap());
+        assert_eq!(
+            expected_revision(&headers).unwrap(),
+            Some(revision.as_str())
+        );
+        headers.append(IF_MATCH, tag.parse().unwrap());
+        assert!(expected_revision(&headers).is_err());
+        for invalid in [
+            "*".into(),
+            format!("W/{tag}"),
+            format!("{tag}, {tag}"),
+            format!("nuvio-settings-{revision}"),
+            tag.replace("settings", "library"),
+            tag.replace("ab", "AB"),
+            tag.replace("ab", "az"),
+            tag.replace("ab", "a"),
+            tag.replace("ab", "abc"),
+        ] {
+            headers.insert(IF_MATCH, invalid.parse().unwrap());
+            assert!(matches!(
+                expected_revision(&headers),
+                Err(DomainError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn stale_settings_are_distinct_from_a_reassigned_profile() {
+        assert_eq!(
+            ApiError(DomainError::SettingsChanged)
+                .into_response()
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(
+            ApiError(DomainError::Conflict("profile identity changed".into()))
+                .into_response()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
 }

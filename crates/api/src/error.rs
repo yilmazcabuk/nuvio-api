@@ -28,6 +28,12 @@ impl IntoResponse for ApiError {
             DomainError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
             DomainError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
             DomainError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            DomainError::SettingsChanged => (
+                StatusCode::PRECONDITION_FAILED,
+                "settings_changed",
+                "Settings changed on another device. Read the current settings and merge again."
+                    .into(),
+            ),
             DomainError::Internal(msg) => {
                 tracing::error!(error = %msg, "internal server error");
                 (

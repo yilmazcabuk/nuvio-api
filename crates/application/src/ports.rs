@@ -297,6 +297,12 @@ pub trait SyncRepository: Send + Sync {
     ) -> Result<usize, DomainError>;
 }
 
+/// The revision is opaque to the application and covers the entire stored document.
+pub struct SettingsBlob {
+    pub json: String,
+    pub revision: String,
+}
+
 /// Outbound persistence port for tracker tokens, tracker settings, tracker TV login,
 /// and opaque per-profile JSON settings documents (settings_blobs, home_catalog,
 /// collections, media_servers).
@@ -368,14 +374,16 @@ pub trait TrackerAndSettingsRepository: Send + Sync {
         user_id: Uuid,
         profile_id: i32,
         platform: &str,
-    ) -> Result<Option<String>, DomainError>;
+    ) -> Result<SettingsBlob, DomainError>;
 
+    /// Check the optional revision in the same transaction that writes the replacement.
     async fn upsert_settings_blob(
         &self,
         user_id: Uuid,
         profile: ProfileWrite,
         platform: &str,
         settings_json: &str,
+        expected_revision: Option<&str>,
     ) -> Result<(), DomainError>;
 }
 

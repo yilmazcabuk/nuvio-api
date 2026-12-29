@@ -74,6 +74,14 @@ async fn openapi_spec_includes_all_domains() {
     assert!(json["paths"]["/v1/auth/login"].is_object());
     assert!(json["paths"]["/v1/profiles"].is_object());
     assert!(json["paths"]["/v1/sync/overview"].is_object());
+    let settings = &json["paths"]["/v1/sync/profiles/{profile_index}/settings/{platform}"];
+    assert!(settings["get"]["responses"]["200"]["headers"]["ETag"].is_object());
+    assert!(settings["put"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "If-Match" && p["in"] == "header" && p["required"] == false));
+    assert!(settings["put"]["responses"]["412"].is_object());
     let watched = "/v1/sync/profiles/{profile_index}/watched";
     assert!(json["paths"][watched]["get"].is_object());
     assert!(json["paths"][watched]["put"].is_object());

@@ -221,7 +221,8 @@ pub fn build_router(state: AppState) -> Router {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([axum::http::header::ETAG]);
 
     let x_request_id = HeaderName::from_static("x-request-id");
     let openapi = ApiDoc::openapi();

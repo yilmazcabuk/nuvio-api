@@ -71,3 +71,25 @@ A progress batch accepts at most 500 input rows. The newest `last_watched` wins
 per logical key, including backward seeks. Older checkpoints and exact retries
 do not emit events. Snapshot rows and cursors share a database snapshot.
 Library items and events preserve `logo` when an older client omits it.
+
+### Updating profile settings across devices
+
+Read `GET /v1/sync/profiles/{profile_index}/settings/{platform}` before editing.
+The response still contains `{"settings": {...}}`. Keep the full `ETag` header,
+including its quotes, and return it as `If-Match` on the PUT to the same URL.
+Send `X-Nuvio-Profile-Id` as well to guard against a reassigned profile slot.
+
+The strong tag has the form `"nuvio-settings-<64 lowercase hex digits>"`.
+It covers the entire stored JSONB document, including fields unknown to the
+client. A missing document starts as `{}`. The server checks the tag while
+holding the profile lock, so concurrent first writes are protected too.
+
+- HTTP 204 confirms the replacement.
+- HTTP 412 (`settings_changed`) leaves the document unchanged. Read the latest
+  version, merge pending edits and submit the new tag.
+- HTTP 400 rejects weak, malformed, wildcard, duplicate or multiple tags.
+- HTTP 404 and 409 signal a missing or reassigned profile respectively.
+
+Clients omitting `If-Match` retain unconditional replacement behavior. Upgrade all
+API replicas before enabling conditional writes, and configure reverse proxies
+to pass both headers unchanged. No database migration is required.

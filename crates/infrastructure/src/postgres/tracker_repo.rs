@@ -1,14 +1,15 @@
 use super::profile_repo::{begin_profile_write, WriteScope};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use nuvio_application::ports::{MaintenanceRepository, TrackerAndSettingsRepository};
+use nuvio_application::ports::{MaintenanceRepository, SettingsBlob, TrackerAndSettingsRepository};
 use nuvio_domain::profile::ProfileWrite;
 use nuvio_domain::tracker::{
     MaintenanceReport, TrackerKind, TrackerSettings, TrackerTokenRecord, TrackerTvLoginSession,
     UpsertTrackerTokenInput,
 };
 use nuvio_domain::DomainError;
-use sqlx::{FromRow, PgPool};
+use sha2::{Digest, Sha256};
+use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -19,6 +20,32 @@ pub struct PgTrackerRepository {
 impl PgTrackerRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    // Both reads and preconditions use PostgreSQL's JSONB representation. The initial
+    // empty document has the same revision as a deliberately saved empty object.
+    async fn read_settings<'e>(
+        executor: impl Executor<'e, Database = Postgres>,
+        user_id: Uuid,
+        profile_id: i32,
+        platform: &str,
+    ) -> Result<SettingsBlob, DomainError> {
+        let json = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT settings_json::text
+            FROM profile_settings_blobs
+            WHERE user_id = $1 AND profile_id = $2 AND platform = $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_id)
+        .bind(platform)
+        .fetch_optional(executor)
+        .await
+        .map_err(map_db_err)?
+        .unwrap_or_else(|| "{}".into());
+        let revision = format!("{:x}", Sha256::digest(json.as_bytes()));
+        Ok(SettingsBlob { json, revision })
     }
 }
 
@@ -300,21 +327,8 @@ impl TrackerAndSettingsRepository for PgTrackerRepository {
         user_id: Uuid,
         profile_id: i32,
         platform: &str,
-    ) -> Result<Option<String>, DomainError> {
-        let raw = sqlx::query_scalar::<_, String>(
-            r#"
-            SELECT settings_json::text
-            FROM profile_settings_blobs
-            WHERE user_id = $1 AND profile_id = $2 AND platform = $3
-            "#,
-        )
-        .bind(user_id)
-        .bind(profile_id)
-        .bind(platform)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_db_err)?;
-        Ok(raw)
+    ) -> Result<SettingsBlob, DomainError> {
+        Self::read_settings(&self.pool, user_id, profile_id, platform).await
     }
 
     async fn upsert_settings_blob(
@@ -323,9 +337,17 @@ impl TrackerAndSettingsRepository for PgTrackerRepository {
         profile: ProfileWrite,
         platform: &str,
         settings_json: &str,
+        expected_revision: Option<&str>,
     ) -> Result<(), DomainError> {
         let (mut tx, profile_id) =
             begin_profile_write(&self.pool, user_id, profile, WriteScope::Own).await?;
+        // Lock the profile first, including for first writes when no settings row exists.
+        if let Some(expected) = expected_revision {
+            let current = Self::read_settings(&mut *tx, user_id, profile_id, platform).await?;
+            if current.revision != expected {
+                return Err(DomainError::SettingsChanged);
+            }
+        }
         sqlx::query(
             r#"
             INSERT INTO profile_settings_blobs (user_id, profile_id, platform, settings_json)

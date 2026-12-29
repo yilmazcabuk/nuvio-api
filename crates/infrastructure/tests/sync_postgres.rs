@@ -134,6 +134,61 @@ async fn library_snapshots_and_events_keep_logos_across_legacy_updates() -> Resu
 
 #[tokio::test]
 #[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
+async fn settings_preconditions_serialize_first_writes_and_replacements() -> Result<()> {
+    let (pool, user, id, _) = fixture().await?;
+    let tracker = TrackerService::new(Arc::new(PgTrackerRepository::new(pool)));
+    let mut basis = tracker.get_settings_blob(user, 2, "winui").await?;
+    assert_eq!(basis.json, "{}");
+    assert_eq!(
+        basis.revision,
+        "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    );
+
+    // Two readers saw the same document. Exactly one may replace it, including
+    // the first time when there is no row in profile_settings_blobs yet.
+    for round in [1, 2] {
+        let a = format!(r#"{{"a": {round}}}"#);
+        let b = format!(r#"{{"b": {round}}}"#);
+        let expected = Some(basis.revision.as_str());
+        let results = tokio::join!(
+            tracker.upsert_settings_blob(user, 2, Some(id), "winui", &a, expected),
+            tracker.upsert_settings_blob(user, 2, Some(id), "winui", &b, expected),
+        );
+        let winner = match results {
+            (Ok(()), Err(DomainError::SettingsChanged)) => a,
+            (Err(DomainError::SettingsChanged), Ok(())) => b,
+            other => panic!("expected exactly one successful settings write, got {other:?}"),
+        };
+        let current = tracker.get_settings_blob(user, 2, "winui").await?;
+        assert_eq!(current.json, winner);
+        assert_ne!(current.revision, basis.revision);
+        basis = current;
+    }
+
+    // Legacy clients may still write without a precondition. Their edits must
+    // invalidate any outstanding conditional request on the same platform.
+    tracker
+        .upsert_settings_blob(user, 2, None, "winui", r#"{"old":true}"#, None)
+        .await?;
+    assert!(matches!(
+        tracker
+            .upsert_settings_blob(user, 2, Some(id), "winui", "{}", Some(&basis.revision))
+            .await,
+        Err(DomainError::SettingsChanged)
+    ));
+    assert_eq!(
+        tracker.get_settings_blob(user, 2, "winui").await?.json,
+        r#"{"old": true}"#
+    );
+    assert_eq!(
+        tracker.get_settings_blob(user, 2, "desktop").await?.json,
+        "{}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
 async fn stale_edits_cannot_repopulate_a_deleted_or_replaced_slot() -> Result<()> {
     let (pool, user, id, sync) = fixture().await?;
     let profiles = PgProfileRepository::new(pool.clone());
@@ -163,7 +218,7 @@ async fn stale_edits_cannot_repopulate_a_deleted_or_replaced_slot() -> Result<()
     ));
     assert!(matches!(
         tracker
-            .upsert_settings_blob(user, 2, Some(id), "desktop", "{}")
+            .upsert_settings_blob(user, 2, Some(id), "desktop", "{}", None)
             .await,
         Err(DomainError::Conflict(_))
     ));

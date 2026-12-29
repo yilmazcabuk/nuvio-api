@@ -17,6 +17,9 @@ pub enum DomainError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("settings changed since they were read")]
+    SettingsChanged,
+
     #[error("internal error: {0}")]
     Internal(String),
 }

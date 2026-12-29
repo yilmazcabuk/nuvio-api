@@ -8,7 +8,7 @@ use nuvio_domain::tracker::{
 use nuvio_domain::DomainError;
 use uuid::Uuid;
 
-use crate::ports::TrackerAndSettingsRepository;
+use crate::ports::{SettingsBlob, TrackerAndSettingsRepository};
 
 #[derive(Debug, Clone)]
 pub struct TrackerTvExchangeCommand {
@@ -191,14 +191,12 @@ impl TrackerService {
         user_id: Uuid,
         raw_profile_index: i32,
         platform: &str,
-    ) -> Result<String, DomainError> {
+    ) -> Result<SettingsBlob, DomainError> {
         let idx = ProfileIndex::parse(raw_profile_index)?;
         let normalized_platform = validate_platform(platform)?;
-        Ok(self
-            .repo
+        self.repo
             .get_settings_blob(user_id, idx.value(), &normalized_platform)
-            .await?
-            .unwrap_or_else(|| "{}".to_string()))
+            .await
     }
 
     pub async fn upsert_settings_blob(
@@ -208,11 +206,18 @@ impl TrackerService {
         expected_id: Option<Uuid>,
         platform: &str,
         settings_json: &str,
+        expected_revision: Option<&str>,
     ) -> Result<(), DomainError> {
         let profile = ProfileWrite::new(raw_profile_index, expected_id)?;
         let normalized_platform = validate_platform(platform)?;
         self.repo
-            .upsert_settings_blob(user_id, profile, &normalized_platform, settings_json)
+            .upsert_settings_blob(
+                user_id,
+                profile,
+                &normalized_platform,
+                settings_json,
+                expected_revision,
+            )
             .await
     }
 }
@@ -332,8 +337,11 @@ mod tests {
             _: Uuid,
             _: i32,
             _: &str,
-        ) -> Result<Option<String>, DomainError> {
-            Ok(None)
+        ) -> Result<SettingsBlob, DomainError> {
+            Ok(SettingsBlob {
+                json: "{}".into(),
+                revision: "initial".into(),
+            })
         }
         async fn upsert_settings_blob(
             &self,
@@ -341,6 +349,7 @@ mod tests {
             _: ProfileWrite,
             _: &str,
             _: &str,
+            _: Option<&str>,
         ) -> Result<(), DomainError> {
             Ok(())
         }
