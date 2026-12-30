@@ -18,6 +18,51 @@ async fn age(pool: &PgPool, ids: &[Uuid], seconds: i32) -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
+async fn preview_shows_only_public_details_for_active_seats_without_joining() -> Result<()> {
+    let (pool, party) = fixture().await?;
+    let owner = user(&pool).await?;
+    let guest = user(&pool).await?;
+    let mut host = identity("host");
+    host.avatar_color = Some("#acB123".into());
+    host.avatar_url = Some("https://private.invalid/avatar?token=secret".into());
+    let created = party.create(owner, host, "{}", None).await?;
+    let room = created.party.unwrap();
+    let mut visitor = identity("guest");
+    visitor.display_name = "J\u{202e}a\nne".into();
+    visitor.avatar_url = Some("file:///private/avatar.jpg".into());
+    visitor.avatar_color = Some("#abcdef/path".into());
+    let joined = party.join(&room.code, guest, visitor).await?;
+    for _ in 0..2 {
+        let preview = party.preview(&room.code).await?;
+        let host = preview.host.unwrap();
+        assert_eq!(Some(host.id), created.member_id);
+        assert_eq!(host.avatar_color.as_deref(), Some("#acB123"));
+        assert!(host.avatar_url.is_none());
+        assert_eq!(preview.participants.len(), 2);
+        assert!(preview
+            .participants
+            .iter()
+            .all(|member| member.avatar_url.is_none()));
+        let visitor = preview
+            .participants
+            .iter()
+            .find(|m| Some(m.id) == joined.member_id)
+            .unwrap();
+        assert_eq!(visitor.display_name, "Jane");
+        assert!(visitor.avatar_color.is_none());
+    }
+    party.leave(room.id, guest, "guest").await?;
+    let preview = party.preview(&room.code).await?;
+    assert_eq!(preview.participants.len(), 1);
+    assert_eq!(Some(preview.participants[0].id), created.member_id);
+    party.end(room.id, owner, "host").await?;
+    let ended = party.preview(&room.code).await?;
+    assert!(ended.host.is_none() && ended.participants.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
 async fn heartbeat_keeps_host_then_expiry_hands_off_once_and_closes_an_empty_room() -> Result<()> {
     let (pool, party) = fixture().await?;
     let owner = user(&pool).await?;
@@ -160,7 +205,7 @@ async fn no_overbooking_or_restoring_removed_members_on_rejoin() -> Result<()> {
     assert_eq!(reconnected.member_id, first);
     assert_eq!(reconnected.members.len(), 2);
     age(&pool, &[first.unwrap()], PARTY_HEARTBEAT_GRACE_SECS + 1).await?;
-    assert_eq!(party.preview(&room.code).await?.members, 1);
+    assert_eq!(party.preview(&room.code).await?.participants.len(), 1);
     assert_eq!(
         party
             .heartbeat(room.id, user, "first")

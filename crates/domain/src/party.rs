@@ -118,6 +118,28 @@ pub struct PartyMember {
     pub avatar_color: Option<String>,
 }
 
+impl PartyMember {
+    /// An invite holder can see the room name and tint. External avatar URLs may
+    /// contain private paths or credentials and must stay out of the preview.
+    pub fn for_preview(mut self) -> Self {
+        self.avatar_url = None;
+        self.avatar_color = self.avatar_color.filter(|color| {
+            color.strip_prefix('#').is_some_and(|hex| {
+                hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        });
+        self.display_name = self
+            .display_name
+            .chars()
+            .filter(|c| {
+                !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            .take(MAX_DISPLAY_NAME_LEN)
+            .collect();
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PartyRoom {
     pub id: Uuid,
@@ -147,7 +169,7 @@ pub struct PartySnapshot {
 pub struct PartyPreview {
     pub media_json: Option<String>,
     pub host: Option<PartyMember>,
-    pub members: usize,
+    pub participants: Vec<PartyMember>,
     pub max_members: i32,
     pub error: Option<String>,
 }

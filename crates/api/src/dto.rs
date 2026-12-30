@@ -991,6 +991,7 @@ pub struct PartyPreviewDto {
     pub media: Option<serde_json::Value>,
     pub host: Option<PartyMemberDto>,
     pub members: usize,
+    pub participants: Vec<PartyMemberDto>,
     pub max_members: i32,
     pub error: Option<String>,
 }
@@ -1003,7 +1004,8 @@ impl From<nuvio_domain::party::PartyPreview> for PartyPreviewDto {
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok()),
             host: p.host.map(Into::into),
-            members: p.members,
+            members: p.participants.len(),
+            participants: p.participants.into_iter().map(Into::into).collect(),
             max_members: p.max_members,
             error: p.error,
         }
@@ -1091,6 +1093,35 @@ impl From<nuvio_domain::voice::VoiceParticipant> for VoiceParticipantDto {
             deafened: p.deafened,
             speaking: p.speaking,
         }
+    }
+}
+
+#[cfg(test)]
+mod party_tests {
+    use super::*;
+    use nuvio_domain::party::{PartyMember, PartyPreview};
+
+    #[test]
+    fn preview_retains_numeric_members_alongside_the_public_roster() {
+        let host = PartyMember {
+            id: Uuid::nil(),
+            display_name: "Alex".into(),
+            avatar_url: Some("https://private.invalid/avatar".into()),
+            avatar_color: Some("#113355".into()),
+        }
+        .for_preview();
+        let json = serde_json::to_value(PartyPreviewDto::from(PartyPreview {
+            media_json: Some("{}".into()),
+            host: Some(host.clone()),
+            participants: vec![host],
+            max_members: 8,
+            error: None,
+        }))
+        .unwrap();
+        assert_eq!(json["members"], 1);
+        assert_eq!(json["participants"][0], json["host"]);
+        assert_eq!(json["host"]["avatar_color"], "#113355");
+        assert!(json["host"]["avatar_url"].is_null());
     }
 }
 

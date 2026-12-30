@@ -459,7 +459,7 @@ impl PartyRepository for PgPartyRepository {
             return Ok(PartyPreview {
                 media_json: None,
                 host: None,
-                members: 0,
+                participants: vec![],
                 max_members: 0,
                 error: Some("party_not_found".into()),
             });
@@ -468,34 +468,36 @@ impl PartyRepository for PgPartyRepository {
             return Ok(PartyPreview {
                 media_json: None,
                 host: None,
-                members: 0,
+                participants: vec![],
                 max_members: party.max_members,
                 error: Some("party_ended".into()),
             });
         }
 
-        let members = sqlx::query_as::<_, PartyMemberRow>(
+        let participants = sqlx::query_as::<_, PartyMemberRow>(
             r#"
-            SELECT id, display_name, avatar_url, avatar_color
+            SELECT id, display_name, NULL::text AS avatar_url, avatar_color
             FROM watch_party_members
             WHERE party_id = $1 AND status = 'active'
-            ORDER BY joined_at ASC
+            ORDER BY joined_at, id
             "#,
         )
         .bind(party.id)
         .fetch_all(&self.pool)
         .await
-        .map_err(map_db_err)?;
+        .map_err(map_db_err)?
+        .into_iter()
+        .map(|row| PartyMember::from(row).for_preview())
+        .collect::<Vec<_>>();
 
         let host = party
             .host_member_id
-            .and_then(|hid| members.iter().find(|m| m.id == hid).cloned())
-            .map(Into::into);
+            .and_then(|hid| participants.iter().find(|m| m.id == hid).cloned());
 
         Ok(PartyPreview {
             media_json: Some(party.media_json),
             host,
-            members: members.len(),
+            participants,
             max_members: party.max_members,
             error: None,
         })

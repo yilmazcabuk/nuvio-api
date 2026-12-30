@@ -46,6 +46,15 @@ Run `cargo test -p nuvio-http --locked` to test the HTTP adapter without buildin
 the PostgreSQL adapter. The workspace tests use a lazy connection pool and run
 without a live PostgreSQL instance.
 
+### Watch party invitations
+
+`GET /v1/party/preview/{code}` lets someone with the code see the host, the media
+and the active roster before choosing a source. Reading the preview does not join
+the room. The numeric `members` count remains available to older clients. Each
+`participants` entry includes the room seat ID, display name and a validated
+`#RRGGBB` color when available. The preview omits avatar URLs, account IDs, device
+identifiers and chat. Treat the invitation code as private.
+
 ### Watch party playback
 
 Send each playback change once through `PUT /v1/party/{party_id}` or the authenticated
