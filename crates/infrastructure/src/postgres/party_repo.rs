@@ -1,6 +1,9 @@
+mod lifecycle;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use nuvio_application::ports::PartyRepository;
+use nuvio_application::ports::{ExpiredSeats, PartyController, PartyRepository, PartyScope};
+use nuvio_domain::party::PARTY_HEARTBEAT_GRACE_SECS;
 use nuvio_domain::party::{
     PartyChatHistory, PartyChatMessage, PartyChatSendResult, PartyIdentity, PartyMember,
     PartyPreview, PartyRoom, PartySnapshot, SocketPermissions,
@@ -87,6 +90,15 @@ impl PgPartyRepository {
         party_id: Uuid,
         member_id: Option<Uuid>,
     ) -> Result<PartySnapshot, DomainError> {
+        let mut conn = self.pool.acquire().await.map_err(map_db_err)?;
+        Self::load_snapshot_in(&mut conn, party_id, member_id).await
+    }
+
+    async fn load_snapshot_in(
+        conn: &mut sqlx::PgConnection,
+        party_id: Uuid,
+        member_id: Option<Uuid>,
+    ) -> Result<PartySnapshot, DomainError> {
         let party = sqlx::query_as::<_, PartyRoomRow>(
             r#"
             SELECT id, code, host_user_id, host_member_id, host_only, max_members,
@@ -97,7 +109,7 @@ impl PgPartyRepository {
             "#,
         )
         .bind(party_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(map_db_err)?;
 
@@ -110,7 +122,7 @@ impl PgPartyRepository {
             "#,
         )
         .bind(party_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(map_db_err)?;
 
@@ -127,6 +139,15 @@ impl PgPartyRepository {
 
 #[async_trait]
 impl PartyRepository for PgPartyRepository {
+    async fn expire_idle_members(
+        &self,
+        scope: PartyScope<'_>,
+    ) -> Result<Vec<ExpiredSeats>, DomainError> {
+        lifecycle::expire_idle_members(&self.pool, scope)
+            .await
+            .map_err(map_db_err)
+    }
+
     async fn chat_device(
         &self,
         party: Uuid,
@@ -137,6 +158,7 @@ impl PartyRepository for PgPartyRepository {
             "SELECT m.device_id FROM watch_party_members m
              JOIN watch_parties p ON p.id=m.party_id
              WHERE m.party_id=$1 AND m.user_id=$2 AND m.status='active' AND p.status='active'
+               AND m.last_seen_at > NOW() - make_interval(secs => $4::int)
                AND (m.device_id=$3 OR m.id IN (
                    SELECT member_id FROM watch_party_companions WHERE user_id=$2 AND device_id=$3
                ))
@@ -145,6 +167,7 @@ impl PartyRepository for PgPartyRepository {
         .bind(party)
         .bind(user)
         .bind(device)
+        .bind(PARTY_HEARTBEAT_GRACE_SECS)
         .fetch_optional(&self.pool)
         .await
         .map_err(map_db_err)?
@@ -170,11 +193,13 @@ impl PartyRepository for PgPartyRepository {
         sqlx::query_as::<_, (bool, bool, String)>(
             "SELECT m.is_host, p.host_only, m.display_name FROM watch_party_members m
              JOIN watch_parties p ON p.id=m.party_id
-             WHERE m.party_id=$1 AND m.user_id=$2 AND m.id=$3 AND m.status='active' AND p.status='active'"
+             WHERE m.party_id=$1 AND m.user_id=$2 AND m.id=$3 AND m.status='active' AND p.status='active'
+               AND m.last_seen_at > NOW() - make_interval(secs => $4::int)"
         )
         .bind(party)
         .bind(user)
         .bind(member)
+        .bind(PARTY_HEARTBEAT_GRACE_SECS)
         .fetch_optional(&self.pool)
         .await
         .map(|row| row.map(|(is_host, host_only, display_name)| SocketPermissions {
@@ -283,18 +308,34 @@ impl PartyRepository for PgPartyRepository {
         .await
         .map_err(map_db_err)?;
 
-        let member_id = if let Some((mid, status, owner)) = existing {
-            if owner != Some(user_id) {
+        if let Some((_, status, owner)) = &existing {
+            if *owner != Some(user_id) {
                 return Ok(Self::err_snapshot("not_member"));
             }
             if status == "removed" {
                 return Ok(Self::err_snapshot("removed"));
             }
+        }
+        // A returning device also needs a free seat unless it is still within its grace period.
+        if !matches!(&existing, Some((_, status, _)) if status == "active") {
+            let count = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM watch_party_members WHERE party_id = $1 AND status = 'active'",
+            )
+            .bind(party.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+            if count >= party.max_members as i64 {
+                return Ok(Self::err_snapshot("party_full"));
+            }
+        }
+        let member_id = if let Some((mid, _, _)) = existing {
             sqlx::query(
                 r#"
                 UPDATE watch_party_members
                 SET status = 'active', user_id = $2, profile_index = $3,
                     display_name = $4, avatar_url = $5, avatar_color = $6,
+                    joined_at = CASE WHEN status = 'active' THEN joined_at ELSE NOW() END,
                     last_seen_at = NOW(), left_at = NULL
                 WHERE id = $1
                 "#,
@@ -310,18 +351,6 @@ impl PartyRepository for PgPartyRepository {
             .map_err(map_db_err)?;
             mid
         } else {
-            let count = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM watch_party_members WHERE party_id = $1 AND status = 'active'",
-            )
-            .bind(party.id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_db_err)?;
-
-            if count >= party.max_members as i64 {
-                return Ok(Self::err_snapshot("party_full"));
-            }
-
             sqlx::query_scalar::<_, Uuid>(
                 r#"
                 INSERT INTO watch_party_members (
@@ -361,6 +390,7 @@ impl PartyRepository for PgPartyRepository {
                 UPDATE watch_party_members
                 SET profile_index = $3, user_id = $2, last_seen_at = NOW()
                 WHERE id = $1 AND user_id = $2 AND profile_index = $3 AND status = 'active'
+                  AND last_seen_at > NOW() - make_interval(secs => $4::int)
                   AND party_id IN (SELECT id FROM watch_parties WHERE status='active')
                 RETURNING party_id, id
                 "#,
@@ -368,6 +398,7 @@ impl PartyRepository for PgPartyRepository {
             .bind(mid)
             .bind(user_id)
             .bind(profile_index)
+            .bind(PARTY_HEARTBEAT_GRACE_SECS)
             .fetch_optional(&self.pool)
             .await
             .map_err(map_db_err)?
@@ -381,6 +412,7 @@ impl PartyRepository for PgPartyRepository {
                     FROM watch_party_members m
                     JOIN watch_parties p ON p.id = m.party_id
                     WHERE m.user_id = $2 AND m.profile_index = $3 AND m.status = 'active' AND p.status = 'active'
+                      AND m.last_seen_at > NOW() - make_interval(secs => $4::int)
                     ORDER BY (m.device_id = $1) DESC, m.joined_at DESC
                     LIMIT 1
                 )
@@ -390,6 +422,7 @@ impl PartyRepository for PgPartyRepository {
             .bind(device_id)
             .bind(user_id)
             .bind(profile_index)
+            .bind(PARTY_HEARTBEAT_GRACE_SECS)
             .fetch_optional(&self.pool)
             .await
             .map_err(map_db_err)?
@@ -476,7 +509,7 @@ impl PartyRepository for PgPartyRepository {
         let member = sqlx::query_as::<_, (Uuid, String)>(
             r#"
             UPDATE watch_party_members
-            SET last_seen_at = NOW()
+            SET last_seen_at = CASE WHEN status='active' THEN NOW() ELSE last_seen_at END
             WHERE party_id = $1 AND device_id = $2
             RETURNING id, status
             "#,
@@ -507,65 +540,91 @@ impl PartyRepository for PgPartyRepository {
     async fn update_party(
         &self,
         party_id: Uuid,
-        device_id: &str,
+        user_id: Uuid,
+        controller: PartyController<'_>,
         media_json: Option<&str>,
         playback_json: Option<&str>,
     ) -> Result<PartySnapshot, DomainError> {
-        let member = sqlx::query_as::<_, (Uuid, bool, String)>(
-            r#"
-            SELECT id, is_host, status
-            FROM watch_party_members
-            WHERE party_id = $1 AND device_id = $2
-            "#,
+        // Lock the room before its member, just like join/leave. Check permissions,
+        // assign a revision and read back this command's snapshot under those locks.
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let party = sqlx::query_as::<_, (bool, String, Option<String>)>(
+            "SELECT host_only, status, playback_json->>'seq'
+             FROM watch_parties WHERE id = $1 FOR UPDATE",
         )
         .bind(party_id)
-        .bind(device_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_db_err)?;
 
-        let Some((member_id, is_host, status)) = member else {
-            return Ok(Self::err_snapshot("not_member"));
-        };
-        if status != "active" {
-            return Ok(Self::err_snapshot("not_member"));
-        }
-
-        let party = sqlx::query_as::<_, (bool, String)>(
-            "SELECT host_only, status FROM watch_parties WHERE id = $1",
-        )
-        .bind(party_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_db_err)?;
-
-        let Some((host_only, party_status)) = party else {
+        let Some((host_only, status, previous)) = party else {
             return Ok(Self::err_snapshot("party_not_found"));
         };
-        if party_status != "active" {
+        if status != "active" {
             return Ok(Self::err_snapshot("party_ended"));
         }
+        let (device, seat) = match controller {
+            PartyController::Device(device) => (Some(device), None),
+            PartyController::Member(member) => (None, Some(member)),
+        };
+        let member = sqlx::query_as::<_, (Uuid, bool)>(
+            "SELECT id, is_host FROM watch_party_members
+             WHERE party_id = $1 AND user_id = $2 AND (device_id = $3 OR id = $4)
+               AND status = 'active' AND last_seen_at > NOW() - make_interval(secs => $5::int)
+             FOR UPDATE",
+        )
+        .bind(party_id)
+        .bind(user_id)
+        .bind(device)
+        .bind(seat)
+        .bind(PARTY_HEARTBEAT_GRACE_SECS)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+        let Some((member_id, is_host)) = member else {
+            return Ok(Self::err_snapshot("not_member"));
+        };
         if !is_host && (host_only || media_json.is_some()) {
             return Ok(Self::err_snapshot("not_host"));
         }
 
-        sqlx::query(
+        // Legacy rooms may lack a sequence. Client-proposed sequence and sender
+        // never determine the order of accepted writes.
+        let seq = previous
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|n| (0..i64::MAX - 1).contains(n))
+            .unwrap_or(0)
+            + 1;
+        let result = sqlx::query(
             r#"
             UPDATE watch_parties
             SET media_json = COALESCE($2::jsonb, media_json),
-                playback_json = COALESCE($3::jsonb, playback_json),
+                playback_json = CASE
+                    WHEN $3::jsonb IS NOT NULL THEN
+                        $3::jsonb || jsonb_build_object('seq', $4::bigint, 'member_id', $5::uuid)
+                    WHEN $2::jsonb IS NOT NULL AND $2::jsonb <> media_json THEN NULL
+                    ELSE playback_json END,
                 updated_at = NOW()
             WHERE id = $1
+              AND ($2::jsonb IS NOT NULL OR $3::jsonb->>'media_key' IS NULL
+                   OR playback_json->>'media_key' IS NULL
+                   OR $3::jsonb->>'media_key' = playback_json->>'media_key')
             "#,
         )
         .bind(party_id)
         .bind(media_json)
         .bind(playback_json)
-        .execute(&self.pool)
+        .bind(seq)
+        .bind(member_id)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_err)?;
 
-        self.load_snapshot(party_id, Some(member_id)).await
+        let mut snapshot = Self::load_snapshot_in(&mut tx, party_id, Some(member_id)).await?;
+        // An old episode's late command receives the current room, without a new event.
+        snapshot.ok = Some(result.rows_affected() == 1);
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(snapshot)
     }
 
     async fn leave_party(
@@ -595,23 +654,9 @@ impl PartyRepository for PgPartyRepository {
             return Ok(Self::err_snapshot("not_member"));
         };
         if host == Some(member_id) {
-            let successor = sqlx::query_as::<_, (Uuid, Uuid)>(
-                "UPDATE watch_party_members SET is_host=true WHERE id=(
-                     SELECT id FROM watch_party_members WHERE party_id=$1 AND status='active'
-                     AND user_id IS NOT NULL ORDER BY joined_at, id LIMIT 1 FOR UPDATE
-                 ) RETURNING id, user_id",
-            )
-            .bind(party_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_db_err)?;
-            if let Some((next, owner)) = successor {
-                sqlx::query("UPDATE watch_parties SET host_member_id=$2, host_user_id=$3, updated_at=NOW() WHERE id=$1")
-                    .bind(party_id).bind(next).bind(owner).execute(&mut *tx).await.map_err(map_db_err)?;
-            } else {
-                sqlx::query("UPDATE watch_parties SET status='ended', host_member_id=NULL, ended_at=NOW() WHERE id=$1")
-                    .bind(party_id).execute(&mut *tx).await.map_err(map_db_err)?;
-            }
+            lifecycle::transfer_host(&mut tx, party_id)
+                .await
+                .map_err(map_db_err)?;
         }
         tx.commit().await.map_err(map_db_err)?;
         self.load_snapshot(party_id, Some(member_id)).await
@@ -622,15 +667,10 @@ impl PartyRepository for PgPartyRepository {
         party_id: Uuid,
         device_id: &str,
     ) -> Result<PartySnapshot, DomainError> {
-        let member = sqlx::query_as::<_, (Uuid, bool)>(
-            "SELECT id, is_host FROM watch_party_members WHERE party_id = $1 AND device_id = $2 AND status = 'active'",
-        )
-        .bind(party_id)
-        .bind(device_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_db_err)?;
-
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let member = lifecycle::lock_for_host_action(&mut tx, party_id, device_id)
+            .await
+            .map_err(map_db_err)?;
         let Some((member_id, is_host)) = member else {
             return Ok(Self::err_snapshot("not_member"));
         };
@@ -642,9 +682,10 @@ impl PartyRepository for PgPartyRepository {
             "UPDATE watch_parties SET status = 'ended', ended_at = NOW(), updated_at = NOW() WHERE id = $1",
         )
         .bind(party_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_err)?;
+        tx.commit().await.map_err(map_db_err)?;
 
         Ok(PartySnapshot {
             party: None,
@@ -662,15 +703,10 @@ impl PartyRepository for PgPartyRepository {
         device_id: &str,
         host_only: bool,
     ) -> Result<PartySnapshot, DomainError> {
-        let member = sqlx::query_as::<_, (Uuid, bool)>(
-            "SELECT id, is_host FROM watch_party_members WHERE party_id = $1 AND device_id = $2 AND status = 'active'",
-        )
-        .bind(party_id)
-        .bind(device_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_db_err)?;
-
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let member = lifecycle::lock_for_host_action(&mut tx, party_id, device_id)
+            .await
+            .map_err(map_db_err)?;
         let Some((member_id, is_host)) = member else {
             return Ok(Self::err_snapshot("not_member"));
         };
@@ -681,9 +717,10 @@ impl PartyRepository for PgPartyRepository {
         sqlx::query("UPDATE watch_parties SET host_only = $2, updated_at = NOW() WHERE id = $1")
             .bind(party_id)
             .bind(host_only)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_db_err)?;
+        tx.commit().await.map_err(map_db_err)?;
 
         self.load_snapshot(party_id, Some(member_id)).await
     }
@@ -694,15 +731,10 @@ impl PartyRepository for PgPartyRepository {
         device_id: &str,
         target_member_id: Uuid,
     ) -> Result<PartySnapshot, DomainError> {
-        let host = sqlx::query_as::<_, (Uuid, bool)>(
-            "SELECT id, is_host FROM watch_party_members WHERE party_id = $1 AND device_id = $2 AND status = 'active'",
-        )
-        .bind(party_id)
-        .bind(device_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_db_err)?;
-
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let host = lifecycle::lock_for_host_action(&mut tx, party_id, device_id)
+            .await
+            .map_err(map_db_err)?;
         let Some((host_member_id, is_host)) = host else {
             return Ok(Self::err_snapshot("not_member"));
         };
@@ -710,17 +742,21 @@ impl PartyRepository for PgPartyRepository {
             return Ok(Self::err_snapshot("not_host"));
         }
         if target_member_id == host_member_id {
-            return self.load_snapshot(party_id, Some(host_member_id)).await;
+            return Ok(Self::err_snapshot("invalid_target"));
         }
 
-        sqlx::query(
-            "UPDATE watch_party_members SET status = 'removed', left_at = NOW() WHERE party_id = $1 AND id = $2",
+        let removed = sqlx::query(
+            "UPDATE watch_party_members SET status = 'removed', left_at = NOW() WHERE party_id = $1 AND id = $2 AND status='active'",
         )
         .bind(party_id)
         .bind(target_member_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_err)?;
+        if removed.rows_affected() == 0 {
+            return Ok(Self::err_snapshot("invalid_target"));
+        }
+        tx.commit().await.map_err(map_db_err)?;
 
         self.load_snapshot(party_id, Some(host_member_id)).await
     }

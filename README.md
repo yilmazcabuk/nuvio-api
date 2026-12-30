@@ -46,9 +46,39 @@ Run `cargo test -p nuvio-http --locked` to test the HTTP adapter without buildin
 the PostgreSQL adapter. The workspace tests use a lazy connection pool and run
 without a live PostgreSQL instance.
 
-### PostgreSQL sync tests
+### Watch party playback
 
-The [sync regression tests](crates/infrastructure/tests/sync_postgres.rs) use a separate
+Send each playback change once through `PUT /v1/party/{party_id}` or the authenticated
+party socket as a `state` broadcast. Both paths check the active seat and host controls
+under the room lock. The server assigns `seq` and `member_id` to each accepted change.
+For the current title, apply the highest sequence received, even when messages arrive
+out of order. The HTTP response and the socket broadcast carry the same committed
+playback state. A socket writer receives its own committed broadcast as confirmation.
+
+Playback contains `paused`, `position_ms` and `at` (server clock in milliseconds).
+Optional fields include `rate` (0.25–4), `waiting` and `media_key`. When a playback-only
+update and the current state name different media keys, the server returns the
+current snapshot with `ok: false` and skips the broadcast. After reconnecting, refresh
+the room with a heartbeat to recover missed changes.
+
+### Watch party heartbeats
+
+Post the original `device_id` to `/v1/party/{party_id}/heartbeat` regularly, including
+while connected to the room socket. Reconnect within 60 seconds of the last heartbeat
+to retain the seat. Clients can report `ready`, `buffering` or `companion` using the
+socket's `track` frame with a `status` field in its payload.
+
+After 60 seconds without a heartbeat, the server releases the seat. The longest
+present active member inherits hosting and the existing control policy. The room ends
+if nobody remains. A five-second background sweep handles abandoned rooms. Preview,
+join and authenticated room commands also check for expired seats. Returning after
+expiry requires joining again, subject to capacity and removal rules.
+
+### PostgreSQL sync and watch party tests
+
+The [sync](crates/infrastructure/tests/sync_postgres.rs),
+[room lifecycle](crates/infrastructure/tests/party_lifecycle_postgres.rs) and
+[playback](crates/infrastructure/tests/party_playback_postgres.rs) tests use a separate
 database named `nuvio_sync_test`. Create it on a disposable PostgreSQL 17 instance and
 set `NUVIO_TEST_DATABASE_URL` to its connection URL. The tests apply migrations and
 insert synthetic users. Discard the instance after testing.

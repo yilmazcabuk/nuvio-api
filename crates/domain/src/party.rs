@@ -5,6 +5,8 @@ use crate::profile::ProfileIndex;
 use crate::DomainError;
 
 pub const DEFAULT_MAX_PARTY_MEMBERS: i32 = 6;
+/// Allow a temporary outage and multiple failed heartbeat attempts before releasing a seat.
+pub const PARTY_HEARTBEAT_GRACE_SECS: i32 = 60;
 pub const MAX_CHAT_MESSAGE_LEN: usize = 500;
 pub const MAX_CHAT_HISTORY_LIMIT: i64 = 100;
 pub const MAX_DISPLAY_NAME_LEN: usize = 64;

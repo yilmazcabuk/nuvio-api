@@ -1,0 +1,208 @@
+//! Opt-in, disposable PostgreSQL checks. Age only synthetic seats instead of sleeping.
+mod party_support;
+
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use nuvio_domain::party::{PartyEvent, PARTY_HEARTBEAT_GRACE_SECS};
+use party_support::{fixture, identity, user, Result};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn age(pool: &PgPool, ids: &[Uuid], seconds: i32) -> Result<()> {
+    let rows = sqlx::query("UPDATE watch_party_members SET last_seen_at=NOW()-make_interval(secs => $2::int) WHERE id=ANY($1)")
+        .bind(ids).bind(seconds).execute(pool).await?;
+    assert_eq!(rows.rows_affected(), ids.len() as u64);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
+async fn heartbeat_keeps_host_then_expiry_hands_off_once_and_closes_an_empty_room() -> Result<()> {
+    let (pool, party) = fixture().await?;
+    let owner = user(&pool).await?;
+    let guest = user(&pool).await?;
+    let created = party.create(owner, identity("host"), "{}", None).await?;
+    let room = created.party.unwrap();
+    let host = created.member_id.unwrap();
+    party.set_host_only(room.id, owner, "host", true).await?;
+    let idle = party
+        .join(&room.code, guest, identity("idle"))
+        .await?
+        .member_id
+        .unwrap();
+    let next = party
+        .join(&room.code, guest, identity("next"))
+        .await?
+        .member_id
+        .unwrap();
+    party
+        .track_presence(room.id, owner, host, 1, "{}".into())
+        .await?;
+
+    // A short outage retains the host, permissions and presence.
+    age(&pool, &[host], PARTY_HEARTBEAT_GRACE_SECS / 2).await?;
+    let restored = party.heartbeat(room.id, owner, "host").await?;
+    assert_eq!(restored.member_id, Some(host));
+    assert_eq!(restored.party.unwrap().host_member_id, Some(host));
+    assert!(party.presence(room.id).contains_key(&host));
+    assert!(!party
+        .socket_permissions(room.id, guest, next)
+        .await?
+        .can_control());
+
+    // Expire the two oldest seats together. A simultaneous refresh must not publish twice.
+    let mut events = party.subscribe(room.id);
+    age(&pool, &[host, idle], PARTY_HEARTBEAT_GRACE_SECS + 1).await?;
+    assert!(party
+        .socket_permissions(room.id, owner, host)
+        .await
+        .is_err());
+    let (a, b) = tokio::try_join!(
+        party.heartbeat(room.id, guest, "next"),
+        party.heartbeat(room.id, guest, "next")
+    )?;
+    for snapshot in [a, b] {
+        assert_eq!(snapshot.members.len(), 1);
+        let active = snapshot.party.unwrap();
+        assert_eq!(active.host_member_id, Some(next));
+        assert_eq!(active.host_user_id, guest);
+        assert!(active.host_only);
+    }
+    assert!(party.presence(room.id).is_empty());
+    assert!(party
+        .socket_permissions(room.id, guest, next)
+        .await?
+        .can_control());
+    assert_eq!(
+        party
+            .heartbeat(room.id, owner, "host")
+            .await?
+            .error
+            .as_deref(),
+        Some("not_member")
+    );
+    assert_eq!(
+        party.end(room.id, owner, "host").await?.error.as_deref(),
+        Some("not_member")
+    );
+    assert!(party
+        .list_messages(room.id, owner, "host", None)
+        .await
+        .is_err());
+    let mut left = vec![];
+    for _ in 0..3 {
+        let event = tokio::time::timeout(Duration::from_secs(1), events.next())
+            .await?
+            .unwrap();
+        match event.payload {
+            PartyEvent::Presence {
+                member_id,
+                joined: false,
+                ..
+            } => assert_eq!(member_id, host),
+            PartyEvent::MemberLeft {
+                member_id,
+                host_member_id,
+            } => {
+                assert_eq!(host_member_id, Some(next));
+                assert!(event.payload.closes_session(member_id));
+                assert!(!event.payload.closes_session(next));
+                left.push(member_id);
+            }
+            _ => panic!("unexpected room event"),
+        }
+    }
+    assert_eq!(left.len(), 2);
+    assert!(left.contains(&host) && left.contains(&idle));
+
+    // With no clients left to poll, the periodic worker still retires the room.
+    age(&pool, &[next], PARTY_HEARTBEAT_GRACE_SECS + 1).await?;
+    party.expire_idle_members().await?;
+    let event = tokio::time::timeout(Duration::from_secs(1), events.next())
+        .await?
+        .unwrap();
+    assert!(matches!(event.payload, PartyEvent::Ended { party_id } if party_id == room.id));
+    assert_eq!(
+        party.preview(&room.code).await?.error.as_deref(),
+        Some("party_ended")
+    );
+    assert_eq!(
+        party
+            .join(&room.code, guest, identity("new"))
+            .await?
+            .error
+            .as_deref(),
+        Some("party_ended")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
+async fn no_overbooking_or_restoring_removed_members_on_rejoin() -> Result<()> {
+    let (pool, party) = fixture().await?;
+    let user = user(&pool).await?;
+    let room = party
+        .create(user, identity("host"), "{}", None)
+        .await?
+        .party
+        .unwrap();
+    sqlx::query("UPDATE watch_parties SET max_members=2 WHERE id=$1")
+        .bind(room.id)
+        .execute(&pool)
+        .await?;
+    let first = party
+        .join(&room.code, user, identity("first"))
+        .await?
+        .member_id;
+    let reconnected = party.join(&room.code, user, identity("first")).await?;
+    assert_eq!(reconnected.member_id, first);
+    assert_eq!(reconnected.members.len(), 2);
+    age(&pool, &[first.unwrap()], PARTY_HEARTBEAT_GRACE_SECS + 1).await?;
+    assert_eq!(party.preview(&room.code).await?.members, 1);
+    assert_eq!(
+        party
+            .heartbeat(room.id, user, "first")
+            .await?
+            .error
+            .as_deref(),
+        Some("not_member")
+    );
+    let other = party
+        .join(&room.code, user, identity("other"))
+        .await?
+        .member_id
+        .unwrap();
+    assert_eq!(
+        party
+            .join(&room.code, user, identity("first"))
+            .await?
+            .error
+            .as_deref(),
+        Some("party_full")
+    );
+    party.remove_member(room.id, user, "host", other).await?;
+    assert_eq!(
+        party
+            .join(&room.code, user, identity("other"))
+            .await?
+            .error
+            .as_deref(),
+        Some("removed")
+    );
+    assert_eq!(
+        party
+            .join(&room.code, user, identity("first"))
+            .await?
+            .member_id,
+        first
+    );
+    party.leave(room.id, user, "host").await?;
+    assert_eq!(
+        party.preview(&room.code).await?.host.unwrap().id,
+        first.unwrap()
+    );
+    party.end(room.id, user, "first").await?;
+    Ok(())
+}

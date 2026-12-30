@@ -395,9 +395,35 @@ pub trait MaintenanceRepository: Send + Sync {
     ) -> Result<nuvio_domain::tracker::MaintenanceReport, DomainError>;
 }
 
+/// An HTTP update identifies a device. A room socket is bound to a specific member.
+#[derive(Clone, Copy)]
+pub enum PartyController<'a> {
+    Device(&'a str),
+    Member(Uuid),
+}
+
+/// Reconcile only the requested room on live requests. Maintenance handles abandoned rooms.
+pub enum PartyScope<'a> {
+    Room(Uuid),
+    Code(&'a str),
+    Maintenance,
+}
+
+pub struct ExpiredSeats {
+    pub party_id: Uuid,
+    pub members: Vec<Uuid>,
+    /// No host remains when the room closed.
+    pub host_member_id: Option<Uuid>,
+}
+
 /// Outbound persistence port for Watch Party rooms, members, and chat messages.
 #[async_trait]
 pub trait PartyRepository: Send + Sync {
+    async fn expire_idle_members(
+        &self,
+        scope: PartyScope<'_>,
+    ) -> Result<Vec<ExpiredSeats>, DomainError>;
+
     async fn chat_device(
         &self,
         party: Uuid,
@@ -454,7 +480,8 @@ pub trait PartyRepository: Send + Sync {
     async fn update_party(
         &self,
         party_id: Uuid,
-        device_id: &str,
+        user_id: Uuid,
+        controller: PartyController<'_>,
         media_json: Option<&str>,
         playback_json: Option<&str>,
     ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;

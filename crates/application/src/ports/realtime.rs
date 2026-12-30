@@ -13,8 +13,9 @@ pub trait PartyHub: Send + Sync {
     fn subscribe(&self, party_id: Uuid) -> Subscription<PartyRealtimeEvent>;
     fn publish(&self, party_id: Uuid, event: PartyRealtimeEvent);
     fn presence(&self, party_id: Uuid) -> HashMap<Uuid, String>;
-    fn track_presence(&self, party_id: Uuid, member_id: Uuid, state_json: String);
-    fn untrack_presence(&self, party_id: Uuid, member_id: Uuid);
+    fn track_presence(&self, party_id: Uuid, member_id: Uuid, connection: u64, state_json: String);
+    /// A disconnect clears only its own state. Seat expiration clears any connection.
+    fn untrack_presence(&self, party_id: Uuid, member_id: Uuid, connection: Option<u64>);
 }
 
 pub trait VoiceHub: Send + Sync {

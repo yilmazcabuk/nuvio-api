@@ -11,7 +11,9 @@ use nuvio_domain::profile::ProfileIndex;
 use nuvio_domain::DomainError;
 use uuid::Uuid;
 
-use crate::ports::{PartyHub, PartyRepository, Subscription, TokenService};
+use crate::ports::{
+    PartyController, PartyHub, PartyRepository, PartyScope, Subscription, TokenService,
+};
 
 #[derive(Clone)]
 pub struct PartyService {
@@ -39,7 +41,35 @@ impl PartyService {
         if !self.repo.owns_device(party_id, user_id, device_id).await? {
             return Err(DomainError::Forbidden("not a party device".into()));
         }
+        self.reconcile(PartyScope::Room(party_id)).await?;
         Ok(device_id)
+    }
+
+    pub async fn expire_idle_members(&self) -> Result<(), DomainError> {
+        self.reconcile(PartyScope::Maintenance).await
+    }
+
+    async fn reconcile(&self, scope: PartyScope<'_>) -> Result<(), DomainError> {
+        for expired in self.repo.expire_idle_members(scope).await? {
+            let party_id = expired.party_id;
+            for member_id in expired.members {
+                self.hub.untrack_presence(party_id, member_id, None);
+                if expired.host_member_id.is_some() {
+                    self.publish(
+                        party_id,
+                        None,
+                        PartyEvent::MemberLeft {
+                            member_id,
+                            host_member_id: expired.host_member_id,
+                        },
+                    );
+                }
+            }
+            if expired.host_member_id.is_none() {
+                self.publish(party_id, None, PartyEvent::Ended { party_id });
+            }
+        }
+        Ok(())
     }
 
     pub async fn socket_permissions(
@@ -67,15 +97,17 @@ impl PartyService {
         party: Uuid,
         user: Uuid,
         member: Uuid,
+        connection: u64,
         state_json: String,
     ) -> Result<(), DomainError> {
         self.socket_permissions(party, user, member).await?;
-        self.hub.track_presence(party, member, state_json);
+        self.hub
+            .track_presence(party, member, connection, state_json);
         Ok(())
     }
 
-    pub fn untrack_presence(&self, party: Uuid, member: Uuid) {
-        self.hub.untrack_presence(party, member);
+    pub fn untrack_presence(&self, party: Uuid, member: Uuid, connection: u64) {
+        self.hub.untrack_presence(party, member, Some(connection));
     }
 
     pub async fn broadcast(
@@ -87,7 +119,20 @@ impl PartyService {
         payload_json: String,
     ) -> Result<(), DomainError> {
         let permissions = self.socket_permissions(party, user, member).await?;
-        if permissions.can_broadcast(&event) {
+        if !permissions.can_broadcast(&event) {
+            return Ok(());
+        }
+        if event == "state" {
+            // Socket commands must participate in exactly the same ordering as HTTP commands.
+            self.update_and_publish(
+                party,
+                user,
+                PartyController::Member(member),
+                None,
+                Some(&payload_json),
+            )
+            .await?;
+        } else {
             self.publish(
                 party,
                 Some(member),
@@ -150,6 +195,7 @@ impl PartyService {
     ) -> Result<PartySnapshot, DomainError> {
         let code = PartyCode::parse(code)?;
         let identity = identity.validate()?;
+        self.reconcile(PartyScope::Code(code.as_str())).await?;
         let snapshot = self
             .repo
             .join_party(code.as_str(), user_id, &identity)
@@ -186,6 +232,7 @@ impl PartyService {
 
     pub async fn preview(&self, code: &str) -> Result<PartyPreview, DomainError> {
         let code = PartyCode::parse(code)?;
+        self.reconcile(PartyScope::Code(code.as_str())).await?;
         self.repo.preview_party(code.as_str()).await
     }
 
@@ -208,29 +255,56 @@ impl PartyService {
         playback_json: Option<&str>,
     ) -> Result<PartySnapshot, DomainError> {
         let device_id = self.authorize_device(party_id, user_id, device_id).await?;
+        self.update_and_publish(
+            party_id,
+            user_id,
+            PartyController::Device(device_id),
+            media_json,
+            playback_json,
+        )
+        .await
+    }
+
+    async fn update_and_publish(
+        &self,
+        party_id: Uuid,
+        user_id: Uuid,
+        controller: PartyController<'_>,
+        media_json: Option<&str>,
+        playback_json: Option<&str>,
+    ) -> Result<PartySnapshot, DomainError> {
         let snapshot = self
             .repo
-            .update_party(party_id, device_id, media_json, playback_json)
+            .update_party(party_id, user_id, controller, media_json, playback_json)
             .await?;
 
-        if snapshot.error.is_none() {
-            if let Some(media) = media_json {
+        if snapshot.error.is_some() || snapshot.ok == Some(false) {
+            return Ok(snapshot);
+        }
+        if let Some(room) = &snapshot.party {
+            // HTTP callers receive the committed state in the response. Socket writers
+            // also need the broadcast so that they learn the assigned sequence.
+            let exclude = match controller {
+                PartyController::Device(_) => snapshot.member_id,
+                PartyController::Member(_) => None,
+            };
+            if media_json.is_some() {
                 self.publish(
                     party_id,
-                    snapshot.member_id,
+                    exclude,
                     PartyEvent::Media {
-                        media_json: media.into(),
-                        playback_json: playback_json.map(str::to_owned),
+                        media_json: room.media_json.clone(),
+                        playback_json: room.playback_json.clone(),
                     },
                 );
             }
-            if let Some(playback) = playback_json {
+            if let (Some(_), Some(playback)) = (playback_json, &room.playback_json) {
                 self.publish(
                     party_id,
-                    snapshot.member_id,
+                    exclude,
                     PartyEvent::Broadcast {
                         event: "state".into(),
-                        payload_json: playback.into(),
+                        payload_json: playback.clone(),
                     },
                 );
             }
@@ -394,10 +468,10 @@ mod tests {
         fn presence(&self, _: Uuid) -> HashMap<Uuid, String> {
             unimplemented!()
         }
-        fn track_presence(&self, _: Uuid, _: Uuid, _: String) {
+        fn track_presence(&self, _: Uuid, _: Uuid, _: u64, _: String) {
             unimplemented!()
         }
-        fn untrack_presence(&self, _: Uuid, _: Uuid) {
+        fn untrack_presence(&self, _: Uuid, _: Uuid, _: Option<u64>) {
             unimplemented!()
         }
         fn publish(&self, party_id: Uuid, event: PartyRealtimeEvent) {
@@ -437,6 +511,12 @@ mod tests {
 
     #[async_trait]
     impl PartyRepository for StubPartyRepo {
+        async fn expire_idle_members(
+            &self,
+            _: PartyScope<'_>,
+        ) -> Result<Vec<crate::ports::ExpiredSeats>, DomainError> {
+            Ok(vec![])
+        }
         async fn chat_device(&self, _: Uuid, _: Uuid, device: &str) -> Result<String, DomainError> {
             match device {
                 "companion" | "dev-1" => Ok("dev-1".into()),
@@ -525,12 +605,29 @@ mod tests {
         async fn update_party(
             &self,
             _: Uuid,
-            _: &str,
+            user_id: Uuid,
+            controller: PartyController<'_>,
             media: Option<&str>,
             playback: Option<&str>,
         ) -> Result<PartySnapshot, DomainError> {
+            match controller {
+                PartyController::Member(id) => assert_eq!(id, self.member_id),
+                PartyController::Device(id) => assert_eq!(id, "dev-1"),
+            }
             Ok(PartySnapshot {
-                party: None,
+                party: Some(PartyRoom {
+                    id: self.party_id,
+                    code: "WXYZ98".into(),
+                    host_user_id: user_id,
+                    host_member_id: Some(self.member_id),
+                    host_only: false,
+                    max_members: 6,
+                    media_json: media.unwrap_or("{}").into(),
+                    playback_json: playback.map(|_| r#"{"seq":42}"#.into()),
+                    status: "active".into(),
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                }),
                 members: vec![],
                 member_id: Some(self.member_id),
                 server_time_ms: 0,
@@ -651,6 +748,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socket_state_echoes_the_committed_revision_to_the_sender_too() {
+        let party_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let hub = Arc::new(RecordingHub::default());
+        let svc = PartyService::new(
+            Arc::new(StubPartyRepo {
+                party_id,
+                member_id,
+            }),
+            hub.clone(),
+            Arc::new(StubTokens),
+        );
+        svc.broadcast(
+            party_id,
+            Uuid::new_v4(),
+            member_id,
+            "state".into(),
+            r#"{"seq":1}"#.into(),
+        )
+        .await
+        .unwrap();
+        let events = hub.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1.sender_member_id.is_none());
+        assert!(
+            matches!(&events[0].1.payload, PartyEvent::Broadcast { event, payload_json }
+            if event == "state" && payload_json == r#"{"seq":42}"#)
+        );
+    }
+
+    #[tokio::test]
     async fn create_update_chat_and_end_publish_realtime_events() {
         let party_id = Uuid::new_v4();
         let member_id = Uuid::new_v4();
@@ -708,11 +836,12 @@ mod tests {
             .all(|(room, e)| *room == party_id && e.sender_member_id == Some(member_id)));
         let payloads: Vec<_> = events.iter().map(|(_, e)| &e.payload).collect();
         assert!(matches!(payloads.as_slice(), [
-            PartyEvent::Media { .. },
-            PartyEvent::Broadcast { event, .. },
+            PartyEvent::Media { playback_json: Some(media_state), .. },
+            PartyEvent::Broadcast { event, payload_json },
             PartyEvent::Control { host_only: true },
             PartyEvent::Chat(message),
             PartyEvent::Ended { .. },
-        ] if event == "state" && !message.mine && message.body == "hi!"));
+        ] if event == "state" && payload_json == r#"{"seq":42}"# && media_state == payload_json
+            && !message.mine && message.body == "hi!"));
     }
 }

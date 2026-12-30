@@ -1,9 +1,13 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
+use nuvio_domain::DomainError;
 use serde::Deserialize;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::dto::{
@@ -34,6 +38,26 @@ struct IncomingWsFrame {
     frame_type: String,
     event: Option<String>,
     payload: Option<serde_json::Value>,
+}
+
+/// Preserve extension fields and omitted optional values from older clients.
+/// A new room starts at revision 1. Updates get their identity and revision
+/// from the locked room, never from the HTTP or WebSocket payload.
+fn playback_state(mut state: Value) -> Result<String, DomainError> {
+    if !state["paused"].is_boolean()
+        || !matches!(state["position_ms"].as_i64(), Some(0..=31_536_000_000))
+        || !matches!(state["at"].as_i64(), Some(1..253_402_300_800_000))
+        || state
+            .get("rate")
+            .is_some_and(|rate| !rate.as_f64().is_some_and(|r| (0.25..=4.0).contains(&r)))
+        || state.get("waiting").is_some_and(|v| !v.is_boolean())
+        || !(state["media_key"].is_null() || state["media_key"].is_string())
+    {
+        return Err(DomainError::Validation("invalid party playback".into()));
+    }
+    state["seq"] = 1.into();
+    state.as_object_mut().unwrap().remove("member_id");
+    Ok(state.to_string())
 }
 
 #[utoipa::path(
@@ -73,7 +97,7 @@ pub async fn create_party(
     Json(req): Json<PartyCreateRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
     let media_json = req.media.to_string();
-    let playback_json = req.playback.as_ref().map(|v| v.to_string());
+    let playback_json = req.playback.map(playback_state).transpose()?;
     let snap = state
         .party_service
         .create(
@@ -186,7 +210,7 @@ pub async fn update_party(
     Json(req): Json<PartyUpdateRequestDto>,
 ) -> Result<Json<PartySnapshotDto>, ApiError> {
     let media = req.media.as_ref().map(|v| v.to_string());
-    let playback = req.playback.as_ref().map(|v| v.to_string());
+    let playback = req.playback.map(playback_state).transpose()?;
     let snap = state
         .party_service
         .update(
@@ -341,7 +365,7 @@ pub async fn list_messages(
     Ok(Json(history.into()))
 }
 
-/// A socket belongs to one active participant. Room lifecycle events come from REST only.
+/// A socket belongs to one active participant. Clients cannot publish room lifecycle events.
 pub async fn party_ws(
     State(state): State<AppState>,
     AuthUser(identity): AuthUser,
@@ -365,6 +389,9 @@ async fn handle_party_ws(
     member_id: Uuid,
     socket: WebSocket,
 ) {
+    // A replacement socket can be ready before the old connection finishes closing.
+    static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+    let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let (mut tx, mut incoming) = socket.split();
     let mut events = state.party_service.subscribe(party_id);
     if state
@@ -408,13 +435,19 @@ async fn handle_party_ws(
                 let service = &state.party_service;
                 match (frame.frame_type.as_str(), frame.event) {
                     ("track", _) => {
-                        if service.track_presence(party_id, user, member_id, payload.to_string()).await.is_err() {
+                        if service.track_presence(party_id, user, member_id, connection, payload.to_string()).await.is_err() {
                             break;
                         }
                         tracked = true;
                     }
                     ("broadcast", Some(event)) => {
-                        if service.broadcast(party_id, user, member_id, event, payload.to_string()).await.is_err() {
+                        let payload = if event == "state" {
+                            let Ok(state) = playback_state(payload) else { continue };
+                            state
+                        } else {
+                            payload.to_string()
+                        };
+                        if service.broadcast(party_id, user, member_id, event, payload).await.is_err() {
                             break;
                         }
                     }
@@ -424,6 +457,46 @@ async fn handle_party_ws(
         }
     }
     if tracked {
-        state.party_service.untrack_presence(party_id, member_id);
+        state
+            .party_service
+            .untrack_presence(party_id, member_id, connection);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn party_playback_owns_revision_and_preserves_optional_fields() {
+        let state = json!({
+            "seq": 9999, "member_id": Uuid::new_v4(), "at": 5, "paused": false,
+            "position_ms": 0, "media_key": null, "custom": {"field": 3}
+        });
+        let stored: Value = serde_json::from_str(&playback_state(state).unwrap()).unwrap();
+        assert_eq!(stored["seq"], 1);
+        assert!(stored.get("member_id").is_none());
+        assert_eq!(stored["custom"]["field"], 3);
+    }
+
+    #[test]
+    fn malformed_party_playback_cannot_replace_a_valid_room_state() {
+        let base = json!({"at": 1, "paused": true, "position_ms": 2500});
+        assert!(playback_state(base.clone()).is_ok());
+        for (field, invalid) in [
+            ("at", json!(0)),
+            ("position_ms", json!(-1)),
+            ("paused", json!(1)),
+            ("rate", json!(4.1)),
+            ("rate", json!(null)),
+            ("media_key", json!(true)),
+            ("waiting", json!("false")),
+        ] {
+            let mut state = base.clone();
+            state[field] = invalid;
+            assert!(playback_state(state).is_err());
+        }
+        assert!(playback_state(json!({})).is_err());
     }
 }
