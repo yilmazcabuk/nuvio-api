@@ -65,17 +65,48 @@ out of order. The HTTP response and the socket broadcast carry the same committe
 playback state. A socket writer receives its own committed broadcast as confirmation.
 
 Playback contains `paused`, `position_ms` and `at` (server clock in milliseconds).
-Optional fields include `rate` (0.25–4), `waiting` and `media_key`. When a playback-only
-update and the current state name different media keys, the server returns the
-current snapshot with `ok: false` and skips the broadcast. After reconnecting, refresh
-the room with a heartbeat to recover missed changes.
+Optional fields include `rate` (0.25–4), `waiting` and `media_key`. Once a room has a
+media key, each playback-only command needs the same key. A missing or stale key
+returns the current snapshot with `ok: false` and skips the broadcast. After
+reconnecting, refresh the room with a heartbeat to recover missed changes.
+
+### Episodes and host controls
+
+To advance a series, the host sends `device_id`, `media` and `playback` together in
+one update. Set `playback.media_key` to the new episode key (for example,
+`series|tt123|1|2`) and start at position zero. Each participant resolves their own
+source. The room retains its code, membership, permissions and chat.
+
+Only the host can set `waiting: true`. While waiting, only the host can change
+playback, even when shared controls are enabled. The host can release the wait
+by sending updated playback with `waiting: false` and the desired `paused` state.
+
+An authenticated host can pass control to another active member with
+`POST /v1/party/{party_id}/host` and `{"device_id":"my-device","member_id":"<target seat UUID>"}`.
+The previous host keeps their seat. The response contains the updated snapshot and
+the other members receive a `control` event with `host_member_id` and `host_only`.
+An unauthorized seat gets `not_host`. An invalid, departing or self target gets
+`target_not_found`. A transfer preserves an active wait.
+
+### Reactions
+
+Send `{"type":"broadcast","event":"reaction","payload":{"reaction":"clap"}}`
+on the authenticated room socket. Allowed values are `heart`, `laugh`, `wow`, `clap`,
+`sad` and `fire`. The server forwards only the reaction and the sender’s authenticated
+`member_id` to other participants, at most once every 500 ms per socket. The sender
+can display the reaction locally. Reactions expire with delivery and are excluded
+from chat history, room snapshots and presence.
 
 ### Watch party heartbeats
 
 Post the original `device_id` to `/v1/party/{party_id}/heartbeat` regularly, including
 while connected to the room socket. Reconnect within 60 seconds of the last heartbeat
-to retain the seat. Clients can report `ready`, `buffering` or `companion` using the
-socket's `track` frame with a `status` field in its payload.
+to retain the seat. To report readiness, send a frame such as
+`{"type":"track","payload":{"status":"ready","media_key":"series|tt123|1|2"}}`.
+Windows clients report `loading`, `buffering`, `ready`, `paused`, `away` or `companion`.
+The episode key lets a receiver ignore readiness from the previous episode.
+A presence departure can indicate a disconnected socket even while its seat
+remains reserved.
 
 After 60 seconds without a heartbeat, the server releases the seat. The longest
 present active member inherits hosting and the existing control policy. The room ends

@@ -64,7 +64,23 @@ pub fn party_frame(event: &PartyEvent) -> serde_json::Result<Message> {
             json!({"member_id": member_id, "reason": "removed"}),
         ),
         PartyEvent::Ended { party_id } => broadcast("ended", json!({"party_id": party_id})),
-        PartyEvent::Control { host_only } => broadcast("control", json!({"host_only": host_only})),
+        PartyEvent::Control {
+            host_only,
+            host_member_id,
+        } => {
+            let mut payload = json!({"host_only": host_only});
+            if let Some(id) = host_member_id {
+                payload["host_member_id"] = json!(id);
+            }
+            broadcast("control", payload)
+        }
+        PartyEvent::Reaction {
+            member_id,
+            reaction,
+        } => broadcast(
+            "reaction",
+            json!({"member_id": member_id, "reaction": reaction.as_str()}),
+        ),
         PartyEvent::Chat(message) => broadcast("chat", PartyChatMessageDto::from(message.clone())),
         PartyEvent::Media {
             media_json,

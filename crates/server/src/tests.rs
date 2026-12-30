@@ -89,8 +89,21 @@ async fn openapi_spec_includes_all_domains() {
     assert!(json["paths"][format!("{watched}/deltas")]["get"].is_object());
     assert!(json["paths"]["/v1/trackers/tv-login/exchange"].is_object());
     assert!(json["paths"]["/v1/party"].is_object());
+    assert!(json["paths"]["/v1/party/{party_id}/host"]["post"].is_object());
     assert!(json["paths"]["/v1/party/{party_id}/messages"].is_object());
     assert!(json["paths"]["/v1/party/{party_id}/voice/participants"].is_object());
+}
+
+#[tokio::test]
+async fn transferring_a_party_requires_a_signed_in_device() {
+    let request = Request::post("/v1/party/00000000-0000-0000-0000-000000000001/host")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"device_id":"host","member_id":"00000000-0000-0000-0000-000000000002"}"#,
+        ))
+        .unwrap();
+    let response = test_app().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

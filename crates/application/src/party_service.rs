@@ -4,8 +4,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use nuvio_domain::party::{
     ChatMessageBody, PartyChatHistory, PartyChatSendResult, PartyCode, PartyEvent, PartyIdentity,
-    PartyPreview, PartyRealtimeEvent, PartySnapshot, SocketPermissions, DEFAULT_MAX_PARTY_MEMBERS,
-    MAX_CHAT_HISTORY_LIMIT,
+    PartyPreview, PartyReaction, PartyRealtimeEvent, PartySnapshot, SocketPermissions,
+    DEFAULT_MAX_PARTY_MEMBERS, MAX_CHAT_HISTORY_LIMIT,
 };
 use nuvio_domain::profile::ProfileIndex;
 use nuvio_domain::DomainError;
@@ -108,6 +108,25 @@ impl PartyService {
 
     pub fn untrack_presence(&self, party: Uuid, member: Uuid, connection: u64) {
         self.hub.untrack_presence(party, member, Some(connection));
+    }
+
+    pub async fn react(
+        &self,
+        party: Uuid,
+        user: Uuid,
+        member: Uuid,
+        reaction: PartyReaction,
+    ) -> Result<(), DomainError> {
+        self.socket_permissions(party, user, member).await?;
+        self.publish(
+            party,
+            Some(member),
+            PartyEvent::Reaction {
+                member_id: member,
+                reaction,
+            },
+        );
+        Ok(())
     }
 
     pub async fn broadcast(
@@ -364,7 +383,35 @@ impl PartyService {
             self.publish(
                 party_id,
                 snapshot.member_id,
-                PartyEvent::Control { host_only },
+                PartyEvent::Control {
+                    host_only,
+                    host_member_id: snapshot.party.as_ref().and_then(|p| p.host_member_id),
+                },
+            );
+        }
+        Ok(snapshot)
+    }
+
+    pub async fn transfer_host(
+        &self,
+        party_id: Uuid,
+        user_id: Uuid,
+        device_id: &str,
+        target_member_id: Uuid,
+    ) -> Result<PartySnapshot, DomainError> {
+        let device_id = self.authorize_device(party_id, user_id, device_id).await?;
+        let snapshot = self
+            .repo
+            .transfer_host(party_id, device_id, target_member_id)
+            .await?;
+        if let Some(room) = &snapshot.party {
+            self.publish(
+                party_id,
+                snapshot.member_id,
+                PartyEvent::Control {
+                    host_only: room.host_only,
+                    host_member_id: room.host_member_id,
+                },
             );
         }
         Ok(snapshot)
@@ -663,6 +710,14 @@ mod tests {
                 ok: Some(true),
             })
         }
+        async fn transfer_host(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Uuid,
+        ) -> Result<PartySnapshot, DomainError> {
+            unimplemented!()
+        }
         async fn remove_member(
             &self,
             _: Uuid,
@@ -730,6 +785,8 @@ mod tests {
             svc.leave(party, user, "companion").await,
             svc.end(party, user, "companion").await,
             svc.set_host_only(party, user, "companion", false).await,
+            svc.transfer_host(party, user, "companion", Uuid::new_v4())
+                .await,
             svc.remove_member(party, user, "companion", Uuid::new_v4())
                 .await,
         ] {
@@ -838,7 +895,7 @@ mod tests {
         assert!(matches!(payloads.as_slice(), [
             PartyEvent::Media { playback_json: Some(media_state), .. },
             PartyEvent::Broadcast { event, payload_json },
-            PartyEvent::Control { host_only: true },
+            PartyEvent::Control { host_only: true, .. },
             PartyEvent::Chat(message),
             PartyEvent::Ended { .. },
         ] if event == "state" && payload_json == r#"{"seq":42}"# && media_state == payload_json

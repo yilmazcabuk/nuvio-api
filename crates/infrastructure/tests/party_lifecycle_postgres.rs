@@ -3,8 +3,8 @@ mod party_support;
 
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use nuvio_domain::party::{PartyEvent, PARTY_HEARTBEAT_GRACE_SECS};
+use futures_util::{FutureExt, StreamExt};
+use nuvio_domain::party::{PartyEvent, PartyReaction, PARTY_HEARTBEAT_GRACE_SECS};
 use party_support::{fixture, identity, user, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -13,6 +13,149 @@ async fn age(pool: &PgPool, ids: &[Uuid], seconds: i32) -> Result<()> {
     let rows = sqlx::query("UPDATE watch_party_members SET last_seen_at=NOW()-make_interval(secs => $2::int) WHERE id=ANY($1)")
         .bind(ids).bind(seconds).execute(pool).await?;
     assert_eq!(rows.rows_affected(), ids.len() as u64);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
+async fn explicit_handoff_preserves_the_room_and_only_one_host_wins() -> Result<()> {
+    let (pool, party) = fixture().await?;
+    let owner = user(&pool).await?;
+    let guest = user(&pool).await?;
+    let created = party.create(owner, identity("host"), "{}", None).await?;
+    let room = created.party.unwrap();
+    let host = created.member_id.unwrap();
+    party.set_host_only(room.id, owner, "host", true).await?;
+    let first = party
+        .join(&room.code, guest, identity("first"))
+        .await?
+        .member_id
+        .unwrap();
+    let second = party
+        .join(&room.code, guest, identity("second"))
+        .await?
+        .member_id
+        .unwrap();
+    let mut events = party.subscribe(room.id);
+    assert!(party
+        .transfer_host(room.id, guest, "host", first)
+        .await
+        .is_err());
+    assert_eq!(
+        party
+            .transfer_host(room.id, guest, "first", second)
+            .await?
+            .error
+            .as_deref(),
+        Some("not_host")
+    );
+    for target in [host, Uuid::new_v4()] {
+        assert_eq!(
+            party
+                .transfer_host(room.id, owner, "host", target)
+                .await?
+                .error
+                .as_deref(),
+            Some("target_not_found")
+        );
+    }
+    assert!(events.next().now_or_never().is_none());
+
+    let (a, b) = tokio::try_join!(
+        party.transfer_host(room.id, owner, "host", first),
+        party.transfer_host(room.id, owner, "host", second),
+    )?;
+    let (accepted, rejected) = if a.error.is_none() { (a, b) } else { (b, a) };
+    assert_eq!(rejected.error.as_deref(), Some("not_host"));
+    assert_eq!(accepted.member_id, Some(host));
+    assert_eq!(accepted.members.len(), 3);
+    let new_room = accepted.party.unwrap();
+    assert!(new_room.host_only);
+    assert_eq!(new_room.host_user_id, guest);
+    let next = new_room.host_member_id.unwrap();
+    assert!([first, second].contains(&next));
+    let event = tokio::time::timeout(Duration::from_secs(1), events.next())
+        .await?
+        .unwrap();
+    assert_eq!(event.sender_member_id, Some(host));
+    assert!(matches!(event.payload, PartyEvent::Control {
+        host_only: true, host_member_id: Some(id)
+    } if id == next));
+    assert!(events.next().now_or_never().is_none());
+    assert!(
+        !party
+            .socket_permissions(room.id, owner, host)
+            .await?
+            .is_host
+    );
+    assert!(
+        party
+            .socket_permissions(room.id, guest, next)
+            .await?
+            .is_host
+    );
+    assert_eq!(
+        party.end(room.id, owner, "host").await?.error.as_deref(),
+        Some("not_host")
+    );
+    assert_eq!(party.preview(&room.code).await?.host.unwrap().id, next);
+    // The previous host retained a seat, so normal handoff can promote them again.
+    party
+        .leave(
+            room.id,
+            guest,
+            if next == first { "first" } else { "second" },
+        )
+        .await?;
+    assert_eq!(party.preview(&room.code).await?.host.unwrap().id, host);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
+async fn guest_reactions_require_active_membership_and_do_not_enter_chat_or_presence() -> Result<()>
+{
+    let (pool, party) = fixture().await?;
+    let owner = user(&pool).await?;
+    let guest = user(&pool).await?;
+    let room = party
+        .create(owner, identity("host"), "{}", None)
+        .await?
+        .party
+        .unwrap();
+    party.set_host_only(room.id, owner, "host", true).await?;
+    let seat = party
+        .join(&room.code, guest, identity("guest"))
+        .await?
+        .member_id
+        .unwrap();
+    let mut events = party.subscribe(room.id);
+    let reaction = PartyReaction::parse("clap").unwrap();
+    assert!(party.react(room.id, owner, seat, reaction).await.is_err());
+    party.react(room.id, guest, seat, reaction).await?;
+    let event = tokio::time::timeout(Duration::from_secs(1), events.next())
+        .await?
+        .unwrap();
+    assert_eq!(event.sender_member_id, Some(seat));
+    assert!(matches!(event.payload, PartyEvent::Reaction {
+        member_id, reaction: signal
+    } if member_id == seat && signal == reaction));
+    assert!(party
+        .list_messages(room.id, guest, "guest", None)
+        .await?
+        .messages
+        .is_empty());
+    assert!(party.presence(room.id).is_empty());
+    party.remove_member(room.id, owner, "host", seat).await?;
+    assert!(party.react(room.id, guest, seat, reaction).await.is_err());
+    assert_eq!(
+        party
+            .transfer_host(room.id, owner, "host", seat)
+            .await?
+            .error
+            .as_deref(),
+        Some("target_not_found")
+    );
     Ok(())
 }
 

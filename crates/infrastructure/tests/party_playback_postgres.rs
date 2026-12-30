@@ -35,6 +35,92 @@ async fn next_state(events: &mut Subscription<PartyRealtimeEvent>) -> Result<Jso
 
 #[tokio::test]
 #[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
+async fn only_the_current_host_can_advance_and_release_a_wait() -> Result<()> {
+    let (pool, service) = fixture().await?;
+    let host = user(&pool).await?;
+    let guest = user(&pool).await?;
+    let room = service
+        .create(host, identity("host"), "{}", Some(START))
+        .await?
+        .party
+        .unwrap();
+    let joined = service.join(&room.code, guest, identity("guest")).await?;
+    let member = joined.member_id.unwrap();
+    let media = r#"{"meta_type":"series","meta_id":"tt2","season":1,"episode":2}"#;
+    let wait =
+        r#"{"paused":true,"waiting":true,"position_ms":0,"at":7,"media_key":"series|tt2|1|2"}"#;
+    let play = r#"{"paused":false,"position_ms":0,"at":9,"media_key":"series|tt2|1|2"}"#;
+    let mut events = service.subscribe(room.id);
+    let denied = service
+        .update(room.id, guest, "guest", Some(media), Some(wait))
+        .await?;
+    assert_eq!(denied.error.as_deref(), Some("not_host"));
+    let first_wait = wait.replace("series|tt2|1|2", "movie|tt1||");
+    let denied = service
+        .update(room.id, guest, "guest", None, Some(&first_wait))
+        .await?;
+    assert_eq!(denied.error.as_deref(), Some("not_host"));
+    assert!(events.next().now_or_never().is_none());
+
+    let committed = service
+        .update(room.id, host, "host", Some(media), Some(wait))
+        .await?;
+    assert_eq!(committed.members.len(), 2);
+    let state = playback(committed)?;
+    assert_eq!(state["waiting"], true);
+    assert_eq!(state["seq"], 2);
+    let event = tokio::time::timeout(Duration::from_secs(1), events.next())
+        .await?
+        .unwrap();
+    assert!(matches!(
+        event.payload,
+        PartyEvent::Media {
+            playback_json: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(next_state(&mut events).await?, state);
+
+    let denied = service
+        .update(room.id, guest, "guest", None, Some(play))
+        .await?;
+    assert_eq!(denied.error.as_deref(), Some("not_host"));
+    service
+        .broadcast(room.id, guest, member, "state".into(), play.into())
+        .await?;
+    for stale in [FIRST, r#"{"paused":false,"position_ms":0,"at":9}"#] {
+        let ignored = service
+            .update(room.id, host, "host", None, Some(stale))
+            .await?;
+        assert_eq!(ignored.ok, Some(false));
+        assert_eq!(playback(ignored)?, state);
+    }
+    assert!(events.next().now_or_never().is_none());
+
+    let transferred = service.transfer_host(room.id, host, "host", member).await?;
+    assert_eq!(playback(transferred)?, state);
+    let denied = service
+        .update(room.id, host, "host", None, Some(play))
+        .await?;
+    assert_eq!(denied.error.as_deref(), Some("not_host"));
+    let released = playback(
+        service
+            .update(room.id, guest, "guest", None, Some(play))
+            .await?,
+    )?;
+    assert_eq!(released["seq"], 3);
+    assert_eq!(released["paused"], false);
+    let shared = playback(
+        service
+            .update(room.id, host, "host", None, Some(play))
+            .await?,
+    )?;
+    assert_eq!(shared["seq"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires NUVIO_TEST_DATABASE_URL for disposable PostgreSQL"]
 async fn simultaneous_controls_and_socket_updates_have_one_committed_order() -> Result<()> {
     let (pool, service) = fixture().await?;
     let host = user(&pool).await?;

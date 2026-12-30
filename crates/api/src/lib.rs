@@ -27,13 +27,14 @@ use crate::dto::{
     PartyChatMessageDto, PartyChatSendResultDto, PartyCreateRequestDto, PartyDeviceRequestDto,
     PartyHostOnlyRequestDto, PartyIdentityDto, PartyInfoDto, PartyJoinRequestDto,
     PartyLinkProfileRequestDto, PartyMemberDto, PartyPreviewDto, PartyRemoveMemberRequestDto,
-    PartySendMessageRequestDto, PartySnapshotDto, PartyUpdateRequestDto, PluginEntryDto,
-    PollTvLoginResponseDto, ProfileDto, ProfileSyncCursorDto, PushLibraryRequestDto,
-    PushWatchProgressRequestDto, PushWatchedRequestDto, RefreshRequestDto, ReplaceAddonsRequestDto,
-    ReplaceCountResponseDto, ReplacePluginsRequestDto, ResetPinWithPasswordRequestDto,
-    SessionInfoDto, SetPinRequestDto, SettingsBlobDto, SignupRequestDto, StartTvLoginRequestDto,
-    StartTvLoginResponseDto, SyncOverviewDto, SyncPushResponseDto, TrackerSettingsDto,
-    TrackerTokenDto, TrackerTvLoginExchangeRequestDto, UploadedAssetDto, UpsertProfileItemDto,
+    PartySendMessageRequestDto, PartySnapshotDto, PartyTransferHostRequestDto,
+    PartyUpdateRequestDto, PluginEntryDto, PollTvLoginResponseDto, ProfileDto,
+    ProfileSyncCursorDto, PushLibraryRequestDto, PushWatchProgressRequestDto,
+    PushWatchedRequestDto, RefreshRequestDto, ReplaceAddonsRequestDto, ReplaceCountResponseDto,
+    ReplacePluginsRequestDto, ResetPinWithPasswordRequestDto, SessionInfoDto, SetPinRequestDto,
+    SettingsBlobDto, SignupRequestDto, StartTvLoginRequestDto, StartTvLoginResponseDto,
+    SyncOverviewDto, SyncPushResponseDto, TrackerSettingsDto, TrackerTokenDto,
+    TrackerTvLoginExchangeRequestDto, UploadedAssetDto, UpsertProfileItemDto,
     UpsertProfilesRequestDto, UpsertTrackerSettingsRequestDto, UpsertTrackerTokenRequestDto,
     UserInfoDto, VerifyPinRequestDto, VerifyPinResponseDto, VoiceParticipantDto,
     WatchProgressDeltaDto, WatchProgressDeltaPageDto, WatchProgressEntryDto,
@@ -130,6 +131,7 @@ impl Modify for SecurityAddon {
         routes::party::leave_party,
         routes::party::end_party,
         routes::party::set_host_only,
+        routes::party::transfer_host,
         routes::party::remove_member,
         routes::party::send_message,
         routes::party::list_messages,
@@ -196,6 +198,7 @@ impl Modify for SecurityAddon {
         PartyDeviceRequestDto,
         PartyUpdateRequestDto,
         PartyHostOnlyRequestDto,
+        PartyTransferHostRequestDto,
         PartyRemoveMemberRequestDto,
         PartySendMessageRequestDto,
         PartyMemberDto,
@@ -392,6 +395,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/party/{party_id}/host-only",
             put(routes::party::set_host_only),
+        )
+        .route(
+            "/v1/party/{party_id}/host",
+            post(routes::party::transfer_host),
         )
         .route(
             "/v1/party/{party_id}/members/remove",

@@ -57,7 +57,7 @@ pub(super) async fn expire_idle_members(
         }
         let host_member_id = match host {
             Some(id) if !members.contains(&id) => Some(id),
-            _ => transfer_host(&mut tx, party_id).await?,
+            _ => transfer_host(&mut tx, party_id, None).await?,
         };
         changes.push(ExpiredSeats {
             party_id,
@@ -69,27 +69,36 @@ pub(super) async fn expire_idle_members(
     Ok(changes)
 }
 
-/// Call after removing departing members, while holding the room lock.
+/// Hold the room lock throughout. With no requested successor, a departing host
+/// passes ownership to the longest-present eligible member or closes an empty room.
 pub(super) async fn transfer_host(
     connection: &mut PgConnection,
     party_id: Uuid,
+    target: Option<Uuid>,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     let successor = sqlx::query_as::<_, (Uuid, Uuid)>(
-        "UPDATE watch_party_members SET is_host=true WHERE id=(
-             SELECT id FROM watch_party_members WHERE party_id=$1 AND status='active'
-             AND user_id IS NOT NULL ORDER BY joined_at, id LIMIT 1 FOR UPDATE
-         ) RETURNING id, user_id",
+        "SELECT id, user_id FROM watch_party_members
+         WHERE party_id=$1 AND status='active' AND user_id IS NOT NULL
+           AND ($2::uuid IS NULL OR id=$2)
+           AND last_seen_at > NOW() - make_interval(secs => $3::int)
+         ORDER BY joined_at, id LIMIT 1 FOR UPDATE",
     )
     .bind(party_id)
+    .bind(target)
+    .bind(PARTY_HEARTBEAT_GRACE_SECS)
     .fetch_optional(&mut *connection)
     .await?;
     if let Some((next, owner)) = successor {
+        sqlx::query("UPDATE watch_party_members SET is_host=(id=$2) WHERE party_id=$1 AND (is_host OR id=$2)")
+            .bind(party_id).bind(next).execute(&mut *connection).await?;
         sqlx::query("UPDATE watch_parties SET host_member_id=$2, host_user_id=$3, updated_at=NOW() WHERE id=$1")
             .bind(party_id).bind(next).bind(owner).execute(connection).await?;
         Ok(Some(next))
     } else {
-        sqlx::query("UPDATE watch_parties SET status='ended', host_member_id=NULL, ended_at=NOW(), updated_at=NOW() WHERE id=$1")
-            .bind(party_id).execute(connection).await?;
+        if target.is_none() {
+            sqlx::query("UPDATE watch_parties SET status='ended', host_member_id=NULL, ended_at=NOW(), updated_at=NOW() WHERE id=$1")
+                .bind(party_id).execute(connection).await?;
+        }
         Ok(None)
     }
 }
@@ -104,10 +113,12 @@ pub(super) async fn lock_for_host_action(
         "SELECT m.id, m.id=p.host_member_id FROM watch_parties p
          JOIN watch_party_members m ON m.party_id=p.id
          WHERE p.id=$1 AND p.status='active' AND m.device_id=$2 AND m.status='active'
+           AND m.last_seen_at > NOW() - make_interval(secs => $3::int)
          FOR UPDATE OF p",
     )
     .bind(party_id)
     .bind(device_id)
+    .bind(PARTY_HEARTBEAT_GRACE_SECS)
     .fetch_optional(connection)
     .await
 }

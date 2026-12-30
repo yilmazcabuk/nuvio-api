@@ -550,16 +550,19 @@ impl PartyRepository for PgPartyRepository {
         // Lock the room before its member, just like join/leave. Check permissions,
         // assign a revision and read back this command's snapshot under those locks.
         let mut tx = self.pool.begin().await.map_err(map_db_err)?;
-        let party = sqlx::query_as::<_, (bool, String, Option<String>)>(
-            "SELECT host_only, status, playback_json->>'seq'
+        let party = sqlx::query_as::<_, (bool, String, Option<String>, bool)>(
+            "SELECT host_only, status, playback_json->>'seq',
+                    COALESCE(playback_json->>'waiting','false') = 'true'
+                    OR COALESCE($2::jsonb->>'waiting','false') = 'true'
              FROM watch_parties WHERE id = $1 FOR UPDATE",
         )
         .bind(party_id)
+        .bind(playback_json)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_db_err)?;
 
-        let Some((host_only, status, previous)) = party else {
+        let Some((host_only, status, previous, waiting)) = party else {
             return Ok(Self::err_snapshot("party_not_found"));
         };
         if status != "active" {
@@ -586,7 +589,8 @@ impl PartyRepository for PgPartyRepository {
         let Some((member_id, is_host)) = member else {
             return Ok(Self::err_snapshot("not_member"));
         };
-        if !is_host && (host_only || media_json.is_some()) {
+        // A participant's late play or seek cannot release a host's wait.
+        if !is_host && (host_only || waiting || media_json.is_some()) {
             return Ok(Self::err_snapshot("not_host"));
         }
 
@@ -608,8 +612,7 @@ impl PartyRepository for PgPartyRepository {
                     ELSE playback_json END,
                 updated_at = NOW()
             WHERE id = $1
-              AND ($2::jsonb IS NOT NULL OR $3::jsonb->>'media_key' IS NULL
-                   OR playback_json->>'media_key' IS NULL
+              AND ($2::jsonb IS NOT NULL OR playback_json->>'media_key' IS NULL
                    OR $3::jsonb->>'media_key' = playback_json->>'media_key')
             "#,
         )
@@ -656,7 +659,7 @@ impl PartyRepository for PgPartyRepository {
             return Ok(Self::err_snapshot("not_member"));
         };
         if host == Some(member_id) {
-            lifecycle::transfer_host(&mut tx, party_id)
+            lifecycle::transfer_host(&mut tx, party_id, None)
                 .await
                 .map_err(map_db_err)?;
         }
@@ -725,6 +728,35 @@ impl PartyRepository for PgPartyRepository {
         tx.commit().await.map_err(map_db_err)?;
 
         self.load_snapshot(party_id, Some(member_id)).await
+    }
+
+    async fn transfer_host(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        target_member_id: Uuid,
+    ) -> Result<PartySnapshot, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        let host = lifecycle::lock_for_host_action(&mut tx, party_id, device_id)
+            .await
+            .map_err(map_db_err)?;
+        let Some((caller, is_host)) = host else {
+            return Ok(Self::err_snapshot("not_member"));
+        };
+        if !is_host {
+            return Ok(Self::err_snapshot("not_host"));
+        }
+        if caller == target_member_id
+            || lifecycle::transfer_host(&mut tx, party_id, Some(target_member_id))
+                .await
+                .map_err(map_db_err)?
+                .is_none()
+        {
+            return Ok(Self::err_snapshot("target_not_found"));
+        }
+        let snapshot = Self::load_snapshot_in(&mut tx, party_id, Some(caller)).await?;
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(snapshot)
     }
 
     async fn remove_member(

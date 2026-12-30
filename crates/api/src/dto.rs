@@ -902,6 +902,12 @@ pub struct PartyHostOnlyRequestDto {
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PartyTransferHostRequestDto {
+    pub device_id: String,
+    pub member_id: Uuid,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct PartyRemoveMemberRequestDto {
     pub device_id: String,
     pub member_id: Uuid,

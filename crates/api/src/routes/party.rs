@@ -1,10 +1,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
+use nuvio_domain::party::PartyReaction;
 use nuvio_domain::DomainError;
 use serde::Deserialize;
 use serde_json::Value;
@@ -14,7 +16,7 @@ use crate::dto::{
     PartyChatHistoryDto, PartyChatSendResultDto, PartyCreateRequestDto, PartyDeviceRequestDto,
     PartyHostOnlyRequestDto, PartyJoinRequestDto, PartyLinkProfileRequestDto, PartyPreviewDto,
     PartyRemoveMemberRequestDto, PartySendMessageRequestDto, PartySnapshotDto,
-    PartyUpdateRequestDto,
+    PartyTransferHostRequestDto, PartyUpdateRequestDto,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::extractors::AuthUser;
@@ -292,6 +294,28 @@ pub async fn set_host_only(
 
 #[utoipa::path(
     post,
+    path = "/v1/party/{party_id}/host",
+    tag = "party",
+    security(("bearer_auth" = [])),
+    params(("party_id" = Uuid, Path, description = "Watch party UUID")),
+    request_body = PartyTransferHostRequestDto,
+    responses((status = 200, description = "Host transferred or error code in body", body = PartySnapshotDto))
+)]
+pub async fn transfer_host(
+    State(state): State<AppState>,
+    AuthUser(identity): AuthUser,
+    Path(party_id): Path<Uuid>,
+    Json(req): Json<PartyTransferHostRequestDto>,
+) -> Result<Json<PartySnapshotDto>, ApiError> {
+    let snap = state
+        .party_service
+        .transfer_host(party_id, identity.user_id, &req.device_id, req.member_id)
+        .await?;
+    Ok(Json(snap.into()))
+}
+
+#[utoipa::path(
+    post,
     path = "/v1/party/{party_id}/members/remove",
     tag = "party",
     security(("bearer_auth" = [])),
@@ -382,6 +406,16 @@ pub async fn party_ws(
     Ok(ws.on_upgrade(move |socket| handle_party_ws(state, party_id, user, member_id, socket)))
 }
 
+/// Avoid membership lookups and fan-out for repeated clicks on the same socket.
+fn read_reaction(payload: &Value, next: &mut Instant, now: Instant) -> Option<PartyReaction> {
+    if now < *next {
+        return None;
+    }
+    let reaction = PartyReaction::parse(payload["reaction"].as_str()?)?;
+    *next = now + Duration::from_millis(500);
+    Some(reaction)
+}
+
 async fn handle_party_ws(
     state: AppState,
     party_id: Uuid,
@@ -409,6 +443,7 @@ async fn handle_party_ws(
         return;
     }
     let mut tracked = false;
+    let mut next_reaction = Instant::now();
 
     loop {
         tokio::select! {
@@ -440,6 +475,12 @@ async fn handle_party_ws(
                         }
                         tracked = true;
                     }
+                    ("broadcast", Some(event)) if event == "reaction" => {
+                        let Some(reaction) = read_reaction(&payload, &mut next_reaction, Instant::now()) else { continue };
+                        if service.react(party_id, user, member_id, reaction).await.is_err() {
+                            break;
+                        }
+                    }
                     ("broadcast", Some(event)) => {
                         let payload = if event == "state" {
                             let Ok(state) = playback_state(payload) else { continue };
@@ -467,6 +508,38 @@ async fn handle_party_ws(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reactions_are_bounded_and_only_relay_allowed_labels_and_real_seats() {
+        let member_id = Uuid::new_v4();
+        let mut now = Instant::now();
+        let mut next = now;
+        for invalid in [
+            json!({}),
+            json!({"reaction": "other"}),
+            json!({"reaction": 1}),
+        ] {
+            assert!(read_reaction(&invalid, &mut next, now).is_none());
+        }
+        for key in ["heart", "laugh", "wow", "clap", "sad", "fire"] {
+            let raw = json!({"member_id": Uuid::new_v4(), "reaction": key, "extra": "ignored"});
+            let reaction = read_reaction(&raw, &mut next, now).unwrap();
+            let message = party_frame(&nuvio_domain::party::PartyEvent::Reaction {
+                member_id,
+                reaction,
+            })
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap(),
+                json!({
+                    "type": "broadcast", "event": "reaction",
+                    "payload": {"member_id": member_id, "reaction": key}
+                })
+            );
+            assert!(read_reaction(&raw, &mut next, now + Duration::from_millis(499)).is_none());
+            now += Duration::from_millis(500);
+        }
+    }
 
     #[test]
     fn party_playback_owns_revision_and_preserves_optional_fields() {

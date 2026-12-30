@@ -11,6 +11,25 @@ pub const MAX_CHAT_MESSAGE_LEN: usize = 500;
 pub const MAX_CHAT_HISTORY_LIMIT: i64 = 100;
 pub const MAX_DISPLAY_NAME_LEN: usize = 64;
 
+/// Only these transient signals can be displayed above the video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartyReaction(&'static str);
+
+impl PartyReaction {
+    const ALLOWED: [&'static str; 6] = ["heart", "laugh", "wow", "clap", "sad", "fire"];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALLOWED
+            .into_iter()
+            .find(|&key| key == value)
+            .map(Self)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
 /// Validated, normalized watch party room code (uppercase alphanumeric, 4–12 chars).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PartyCode(String);
@@ -224,6 +243,11 @@ pub enum PartyEvent {
     },
     Control {
         host_only: bool,
+        host_member_id: Option<Uuid>,
+    },
+    Reaction {
+        member_id: Uuid,
+        reaction: PartyReaction,
     },
     Chat(PartyChatMessage),
     Media {
@@ -281,6 +305,7 @@ mod tests {
             "ended",
             "member_left",
             "media",
+            "reaction", // Must pass through the typed reaction handler.
             "__presence",
             "unknown",
         ] {

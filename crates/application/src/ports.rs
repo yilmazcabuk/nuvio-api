@@ -505,6 +505,13 @@ pub trait PartyRepository: Send + Sync {
         host_only: bool,
     ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
 
+    async fn transfer_host(
+        &self,
+        party_id: Uuid,
+        device_id: &str,
+        target_member_id: Uuid,
+    ) -> Result<nuvio_domain::party::PartySnapshot, DomainError>;
+
     async fn remove_member(
         &self,
         party_id: Uuid,
