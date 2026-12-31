@@ -1,24 +1,16 @@
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::header::USER_AGENT;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use nuvio_application::{LoginCommand, SignupCommand};
-use serde::Deserialize;
 
 use crate::dto::{
-    ApproveTvLoginRequestDto, AuthTokenResponseDto, ExchangeTvLoginRequestDto, LoginRequestDto,
-    LogoutRequestDto, PollTvLoginResponseDto, RefreshRequestDto, SessionInfoDto, SignupRequestDto,
-    StartTvLoginRequestDto, StartTvLoginResponseDto, UserInfoDto,
+    AuthTokenResponseDto, LoginRequestDto, LogoutRequestDto, RefreshRequestDto, SessionInfoDto,
+    SignupRequestDto, UserInfoDto,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::extractors::AuthUser;
 use crate::state::AppState;
-
-#[derive(Debug, Deserialize)]
-pub struct PollTvLoginQuery {
-    pub code: String,
-    pub device_nonce: String,
-}
 
 #[utoipa::path(
     post,
@@ -163,101 +155,6 @@ pub async fn list_sessions(
 ) -> Result<Json<Vec<SessionInfoDto>>, ApiError> {
     let sessions = state.auth_service.list_sessions(identity.user_id).await?;
     Ok(Json(sessions.into_iter().map(Into::into).collect()))
-}
-
-#[utoipa::path(
-    post,
-    path = "/v1/auth/tv-login/start",
-    tag = "auth",
-    request_body = StartTvLoginRequestDto,
-    responses(
-        (status = 201, description = "TV login code created", body = StartTvLoginResponseDto),
-    )
-)]
-pub async fn start_tv_login(
-    State(state): State<AppState>,
-    Json(req): Json<StartTvLoginRequestDto>,
-) -> Result<(StatusCode, Json<StartTvLoginResponseDto>), ApiError> {
-    let challenge = state
-        .auth_service
-        .start_tv_login(req.device_name.as_deref())
-        .await?;
-    Ok((StatusCode::CREATED, Json(challenge.into())))
-}
-
-#[utoipa::path(
-    get,
-    path = "/v1/auth/tv-login/poll",
-    tag = "auth",
-    params(
-        ("code" = String, Query, description = "TV login code"),
-        ("device_nonce" = String, Query, description = "Device nonce returned by start"),
-    ),
-    responses(
-        (status = 200, description = "TV login status", body = PollTvLoginResponseDto),
-        (status = 404, description = "Session not found", body = ErrorBody),
-    )
-)]
-pub async fn poll_tv_login(
-    State(state): State<AppState>,
-    Query(query): Query<PollTvLoginQuery>,
-) -> Result<Json<PollTvLoginResponseDto>, ApiError> {
-    let status = state
-        .auth_service
-        .poll_tv_login(&query.code, &query.device_nonce)
-        .await?;
-    Ok(Json(status.into()))
-}
-
-#[utoipa::path(
-    post,
-    path = "/v1/auth/tv-login/approve",
-    tag = "auth",
-    security(("bearer_auth" = [])),
-    request_body = ApproveTvLoginRequestDto,
-    responses(
-        (status = 204, description = "TV login approved"),
-        (status = 400, description = "Invalid or expired code", body = ErrorBody),
-        (status = 401, description = "Unauthorized", body = ErrorBody),
-    )
-)]
-pub async fn approve_tv_login(
-    State(state): State<AppState>,
-    AuthUser(identity): AuthUser,
-    Json(req): Json<ApproveTvLoginRequestDto>,
-) -> Result<StatusCode, ApiError> {
-    state
-        .auth_service
-        .approve_tv_login(identity.user_id, &req.code)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[utoipa::path(
-    post,
-    path = "/v1/auth/tv-login/exchange",
-    tag = "auth",
-    request_body = ExchangeTvLoginRequestDto,
-    responses(
-        (status = 200, description = "TV login exchanged for session tokens", body = AuthTokenResponseDto),
-        (status = 400, description = "Session not approved or expired", body = ErrorBody),
-    )
-)]
-pub async fn exchange_tv_login(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<ExchangeTvLoginRequestDto>,
-) -> Result<Json<AuthTokenResponseDto>, ApiError> {
-    let tokens = state
-        .auth_service
-        .exchange_tv_login(
-            &req.code,
-            &req.device_nonce,
-            req.device.map(Into::into).unwrap_or_default(),
-            extract_ua(&headers),
-        )
-        .await?;
-    Ok(Json(tokens.into()))
 }
 
 fn extract_ua(headers: &HeaderMap) -> Option<String> {

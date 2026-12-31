@@ -1,11 +1,10 @@
 use super::profile_repo::{begin_profile_write, WriteScope};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use nuvio_application::ports::{MaintenanceRepository, SettingsBlob, TrackerAndSettingsRepository};
+use nuvio_application::ports::{SettingsBlob, TrackerAndSettingsRepository};
 use nuvio_domain::profile::ProfileWrite;
 use nuvio_domain::tracker::{
-    MaintenanceReport, TrackerKind, TrackerSettings, TrackerTokenRecord, TrackerTvLoginSession,
-    UpsertTrackerTokenInput,
+    TrackerKind, TrackerSettings, TrackerTokenRecord, UpsertTrackerTokenInput,
 };
 use nuvio_domain::DomainError;
 use sha2::{Digest, Sha256};
@@ -228,100 +227,6 @@ impl TrackerAndSettingsRepository for PgTrackerRepository {
         Ok(())
     }
 
-    async fn find_tracker_tv_session(
-        &self,
-        code: &str,
-        tracker: TrackerKind,
-    ) -> Result<Option<TrackerTvLoginSession>, DomainError> {
-        #[derive(FromRow)]
-        struct Row {
-            code: String,
-            tracker: String,
-            owner_user_id: Uuid,
-            status: String,
-            expires_at: DateTime<Utc>,
-        }
-
-        let row = sqlx::query_as::<_, Row>(
-            r#"
-            SELECT code, tracker, owner_user_id, status, expires_at
-            FROM tracker_tv_login_sessions
-            WHERE code = $1 AND tracker = $2
-            "#,
-        )
-        .bind(code)
-        .bind(tracker.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_db_err)?;
-
-        match row {
-            Some(r) => Ok(Some(TrackerTvLoginSession {
-                code: r.code,
-                tracker: TrackerKind::parse(&r.tracker)?,
-                owner_user_id: r.owner_user_id,
-                status: r.status,
-                expires_at: r.expires_at,
-            })),
-            None => Ok(None),
-        }
-    }
-
-    async fn delete_expired_tracker_tv_session(
-        &self,
-        code: &str,
-        owner_user_id: Uuid,
-    ) -> Result<(), DomainError> {
-        sqlx::query("DELETE FROM tracker_tv_login_sessions WHERE code = $1 AND owner_user_id = $2")
-            .bind(code)
-            .bind(owner_user_id)
-            .execute(&self.pool)
-            .await
-            .map_err(map_db_err)?;
-        Ok(())
-    }
-
-    async fn mark_tracker_tv_session_ready(
-        &self,
-        code: &str,
-        tracker: TrackerKind,
-        owner_user_id: Uuid,
-        access_token: &str,
-        refresh_token: Option<&str>,
-        expires_in: Option<i32>,
-        tracker_user_id: Option<&str>,
-        username: Option<&str>,
-    ) -> Result<bool, DomainError> {
-        let res = sqlx::query(
-            r#"
-            UPDATE tracker_tv_login_sessions
-            SET status = 'ready',
-                access_token = $4,
-                refresh_token = $5,
-                expires_in = $6,
-                tracker_user_id = $7,
-                tracker_username = $8
-            WHERE code = $1
-              AND tracker = $2
-              AND owner_user_id = $3
-              AND status = 'pending'
-            "#,
-        )
-        .bind(code)
-        .bind(tracker.as_str())
-        .bind(owner_user_id)
-        .bind(access_token)
-        .bind(refresh_token)
-        .bind(expires_in)
-        .bind(tracker_user_id)
-        .bind(username)
-        .execute(&self.pool)
-        .await
-        .map_err(map_db_err)?;
-
-        Ok(res.rows_affected() > 0)
-    }
-
     async fn get_settings_blob(
         &self,
         user_id: Uuid,
@@ -366,70 +271,6 @@ impl TrackerAndSettingsRepository for PgTrackerRepository {
         .await
         .map_err(map_db_err)?;
         tx.commit().await.map_err(map_db_err)
-    }
-}
-
-#[async_trait]
-impl MaintenanceRepository for PgTrackerRepository {
-    async fn run_cleanup_cycle(&self) -> Result<MaintenanceReport, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
-
-        // Transaction-scoped advisory lock prevents overlapping cleanups across replicas.
-        let acquired = sqlx::query_scalar::<_, bool>(
-            "SELECT pg_try_advisory_xact_lock(hashtext('nuvio_maintenance_cleanup'))",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-
-        if !acquired {
-            tx.commit().await.map_err(map_db_err)?;
-            return Ok(MaintenanceReport {
-                expired_tv_sessions: 0,
-                purged_refresh_sessions: 0,
-                purged_code_attempts: 0,
-            });
-        }
-
-        let tv_res = sqlx::query(
-            "DELETE FROM tv_login_sessions WHERE expires_at < NOW() - INTERVAL '15 minutes'",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-
-        let tracker_tv_res = sqlx::query(
-            "DELETE FROM tracker_tv_login_sessions WHERE expires_at < NOW() - INTERVAL '15 minutes'",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-
-        let refresh_res = sqlx::query(
-            r#"
-            DELETE FROM refresh_sessions
-            WHERE expires_at < NOW() - INTERVAL '7 days'
-               OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '7 days')
-            "#,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-
-        let attempts_res = sqlx::query(
-            "DELETE FROM device_login_code_attempts WHERE attempted_at < NOW() - INTERVAL '24 hours'",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-
-        tx.commit().await.map_err(map_db_err)?;
-
-        Ok(MaintenanceReport {
-            expired_tv_sessions: tv_res.rows_affected() + tracker_tv_res.rows_affected(),
-            purged_refresh_sessions: refresh_res.rows_affected(),
-            purged_code_attempts: attempts_res.rows_affected(),
-        })
     }
 }
 

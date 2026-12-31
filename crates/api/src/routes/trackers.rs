@@ -3,12 +3,11 @@ use axum::http::header::{ETAG, IF_MATCH};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use nuvio_application::TrackerTvExchangeCommand;
 use nuvio_domain::DomainError;
 
 use crate::dto::{
-    SettingsBlobDto, TrackerSettingsDto, TrackerTokenDto, TrackerTvLoginExchangeRequestDto,
-    UpsertTrackerSettingsRequestDto, UpsertTrackerTokenRequestDto,
+    SettingsBlobDto, TrackerSettingsDto, TrackerTokenDto, UpsertTrackerSettingsRequestDto,
+    UpsertTrackerTokenRequestDto,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::extractors::{AuthUser, ExpectedProfile};
@@ -148,42 +147,6 @@ pub async fn upsert_tracker_settings(
             req.enabled_statuses,
             req.row_order,
             req.send_progress,
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[utoipa::path(
-    post,
-    path = "/v1/trackers/tv-login/exchange",
-    tag = "trackers",
-    security(("bearer_auth" = [])),
-    request_body = TrackerTvLoginExchangeRequestDto,
-    responses(
-        (status = 204, description = "Tracker TV login session marked ready"),
-        (status = 403, description = "Session owner mismatch", body = ErrorBody),
-        (status = 404, description = "Session not found", body = ErrorBody),
-        (status = 409, description = "Session already used", body = ErrorBody),
-    )
-)]
-pub async fn exchange_tracker_tv_login(
-    State(state): State<AppState>,
-    AuthUser(identity): AuthUser,
-    Json(req): Json<TrackerTvLoginExchangeRequestDto>,
-) -> Result<StatusCode, ApiError> {
-    state
-        .tracker_service
-        .exchange_tv_login(
-            identity.user_id,
-            TrackerTvExchangeCommand {
-                code: req.code,
-                tracker: req.tracker,
-                access_token: req.access_token,
-                refresh_token: req.refresh_token,
-                expires_in: req.expires_in,
-                tracker_user_id: req.tracker_user_id,
-                username: req.username,
-            },
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

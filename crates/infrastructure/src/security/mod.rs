@@ -9,7 +9,7 @@ use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, 
 use nuvio_application::ports::{GeneratedTokenPair, PasswordHasher, TokenService};
 use nuvio_domain::auth::AuthenticatedIdentity;
 use nuvio_domain::DomainError;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -126,25 +126,12 @@ impl TokenService for JwtTokenService {
         format!("{:x}", hasher.finalize())
     }
 
-    fn generate_tv_login_code(&self) -> String {
+    fn generate_party_code(&self) -> String {
         const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-        let mut raw = [0u8; 8];
-        rand::thread_rng().fill_bytes(&mut raw);
-        let chars: Vec<char> = raw
-            .iter()
-            .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
-            .collect();
-        format!(
-            "{}-{}",
-            chars[..4].iter().collect::<String>(),
-            chars[4..].iter().collect::<String>()
-        )
-    }
-
-    fn generate_device_nonce(&self) -> String {
-        let mut bytes = [0u8; 24];
-        rand::thread_rng().fill_bytes(&mut bytes);
-        URL_SAFE_NO_PAD.encode(bytes)
+        let mut rng = rand::thread_rng();
+        (0..6)
+            .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+            .collect()
     }
 }
 
@@ -190,9 +177,20 @@ mod tests {
 
         let tampered = format!("{token}x");
         assert!(svc.verify_access_token(&tampered).is_err());
+    }
 
-        let code = svc.generate_tv_login_code();
-        assert_eq!(code.len(), 9);
-        assert_eq!(&code[4..5], "-");
+    #[test]
+    fn generates_six_character_party_codes() {
+        let svc = JwtTokenService::new(
+            "super-secret-test-key-that-is-over-32-bytes",
+            "http://localhost:8080".into(),
+            900,
+        )
+        .unwrap();
+        let code = svc.generate_party_code();
+        assert_eq!(code.len(), 6);
+        assert!(code
+            .chars()
+            .all(|c| "23456789ABCDEFGHJKMNPQRSTUVWXYZ".contains(c)));
     }
 }

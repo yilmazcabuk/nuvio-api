@@ -26,7 +26,7 @@ fn test_app() -> Router {
 }
 
 #[tokio::test]
-async fn discovery_sets_security_headers_and_advertises_watch_party() {
+async fn discovery_sets_security_headers_and_advertises_supported_capabilities() {
     let app = test_app();
     let response = app
         .oneshot(
@@ -50,8 +50,15 @@ async fn discovery_sets_security_headers_and_advertises_watch_party() {
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(json["version"], 2);
     assert_eq!(json["api_version"], "v1");
-    assert_eq!(json["capabilities"]["watch_party"], true);
-    assert_eq!(json["capabilities"]["voice_chat"], true);
+    assert_eq!(
+        json["capabilities"],
+        serde_json::json!({
+            "email_password_auth": true,
+            "signup_enabled": true,
+            "watch_party": true,
+            "voice_chat": true,
+        })
+    );
 }
 
 #[tokio::test]
@@ -87,7 +94,8 @@ async fn openapi_spec_includes_all_domains() {
     assert!(json["paths"][watched]["put"].is_object());
     assert!(json["paths"][format!("{watched}/delete")]["post"].is_object());
     assert!(json["paths"][format!("{watched}/deltas")]["get"].is_object());
-    assert!(json["paths"]["/v1/trackers/tv-login/exchange"].is_object());
+    assert!(json["paths"]["/v1/trackers/profiles/{profile_index}/tokens"]["get"].is_object());
+    assert!(json["paths"]["/v1/trackers/profiles/{profile_index}/settings"]["get"].is_object());
     assert!(json["paths"]["/v1/party"].is_object());
     assert!(json["paths"]["/v1/party/{party_id}/host"]["post"].is_object());
     assert!(json["paths"]["/v1/party/{party_id}/messages"].is_object());
@@ -104,59 +112,6 @@ async fn transferring_a_party_requires_a_signed_in_device() {
         .unwrap();
     let response = test_app().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn browser_pairing_requires_confirmation_and_only_reflects_formatted_codes() {
-    for (input, expected) in [("abcd-2345", "ABCD-2345"), ("%22%3E%3Cscript%3E", "")] {
-        let response = test_app()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/tv-login?code={input}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        assert_eq!(response.headers()["x-frame-options"], "DENY");
-        let html = String::from_utf8(
-            response
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(html.contains(&format!("name=\"code\" value=\"{expected}\"")));
-        assert!(!html.contains("<script>"));
-    }
-    let response = test_app()
-        .oneshot(
-            Request::post("/tv-login")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "code=ABCD-2345&email=test%40example.com&password=private-value",
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let html = String::from_utf8(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(!html.contains("private-value"));
 }
 
 #[tokio::test]

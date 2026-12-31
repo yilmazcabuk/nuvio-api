@@ -114,9 +114,10 @@ if nobody remains. A five-second background sweep handles abandoned rooms. Previ
 join and authenticated room commands also check for expired seats. Returning after
 expiry requires joining again, subject to capacity and removal rules.
 
-### PostgreSQL sync and watch party tests
+### PostgreSQL session, sync and watch party tests
 
-The [sync](crates/infrastructure/tests/sync_postgres.rs),
+The [session cleanup](crates/infrastructure/tests/auth_postgres.rs),
+[sync](crates/infrastructure/tests/sync_postgres.rs),
 [room lifecycle](crates/infrastructure/tests/party_lifecycle_postgres.rs) and
 [playback](crates/infrastructure/tests/party_playback_postgres.rs) tests use a separate
 database named `nuvio_sync_test`. Create it on a disposable PostgreSQL 17 instance and

@@ -57,18 +57,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ = interval.tick() => {
                     match maintenance_service.run_once().await {
-                        Ok(report) => {
-                            if report.expired_tv_sessions > 0
-                                || report.purged_refresh_sessions > 0
-                                || report.purged_code_attempts > 0
-                            {
-                                tracing::info!(
-                                    expired_tv = report.expired_tv_sessions,
-                                    purged_refresh = report.purged_refresh_sessions,
-                                    purged_attempts = report.purged_code_attempts,
-                                    "maintenance cleanup completed"
-                                );
-                            }
+                        Ok(0) => {}
+                        Ok(purged_refresh) => {
+                            tracing::info!(purged_refresh, "maintenance cleanup completed");
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "maintenance cleanup cycle failed");
@@ -116,7 +107,7 @@ fn compose(
     )?);
     let object_storage = Arc::new(LocalFsStorage::new(config.storage_dir.clone()));
 
-    let maintenance_service = MaintenanceService::new(tracker_repo.clone());
+    let maintenance_service = MaintenanceService::new(auth_repo.clone());
 
     let services = Services {
         auth_service: AuthService::new(
@@ -126,7 +117,6 @@ fn compose(
             AuthPolicy {
                 signup_enabled: !config.disable_signup,
                 refresh_token_ttl_days: config.refresh_token_ttl_days,
-                tv_login_ttl_minutes: 2,
             },
         ),
         profile_service: ProfileService::new(

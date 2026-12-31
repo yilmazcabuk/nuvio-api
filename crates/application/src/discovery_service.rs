@@ -23,7 +23,6 @@ impl DiscoveryService {
             backend_url: self.public_url.clone(),
             capabilities: DiscoveryCapabilities {
                 email_password_auth: true,
-                tv_login: true,
                 signup_enabled: self.signup_enabled,
                 watch_party: true,
                 voice_chat: true,

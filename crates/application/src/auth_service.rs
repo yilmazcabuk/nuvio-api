@@ -3,7 +3,7 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use nuvio_domain::auth::{
     ActiveSession, AuthTokens, AuthenticatedIdentity, DeviceMetadata, Email, NewRefreshSession,
-    PlainPassword, TvLoginChallenge, TvLoginStatus, User, UserProfileSummary,
+    PlainPassword, User, UserProfileSummary,
 };
 use nuvio_domain::DomainError;
 use uuid::Uuid;
@@ -14,7 +14,6 @@ use crate::ports::{AuthRepository, PasswordHasher, TokenService};
 pub struct AuthPolicy {
     pub signup_enabled: bool,
     pub refresh_token_ttl_days: i64,
-    pub tv_login_ttl_minutes: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -80,12 +79,7 @@ impl AuthService {
     }
 
     pub async fn login(&self, cmd: LoginCommand) -> Result<AuthTokens, DomainError> {
-        let user = self.authenticate(&cmd.email, cmd.password).await?;
-        self.issue_session(&user, cmd.device, cmd.user_agent).await
-    }
-
-    async fn authenticate(&self, email: &str, password: String) -> Result<User, DomainError> {
-        let email = Email::parse(email)?;
+        let email = Email::parse(&cmd.email)?;
         let user = self
             .repo
             .find_user_by_email(email.as_str())
@@ -98,7 +92,7 @@ impl AuthService {
 
         let valid = self
             .hasher
-            .verify_password(password, user.password_hash.clone())
+            .verify_password(cmd.password, user.password_hash.clone())
             .await?;
         if !valid {
             return Err(DomainError::Unauthorized(
@@ -106,18 +100,7 @@ impl AuthService {
             ));
         }
 
-        Ok(user)
-    }
-
-    /// Only the device with the original nonce receives a session.
-    pub async fn approve_tv_login_with_password(
-        &self,
-        email: &str,
-        password: String,
-        code: &str,
-    ) -> Result<(), DomainError> {
-        let user = self.authenticate(email, password).await?;
-        self.approve_tv_login(user.id, code).await
+        self.issue_session(&user, cmd.device, cmd.user_agent).await
     }
 
     pub async fn refresh(&self, raw_refresh_token: &str) -> Result<AuthTokens, DomainError> {
@@ -177,74 +160,6 @@ impl AuthService {
         self.repo.list_active_sessions(user_id).await
     }
 
-    pub async fn start_tv_login(
-        &self,
-        device_name: Option<&str>,
-    ) -> Result<TvLoginChallenge, DomainError> {
-        let code = self.tokens.generate_tv_login_code();
-        let device_nonce = self.tokens.generate_device_nonce();
-        let expires_at = Utc::now() + Duration::minutes(self.policy.tv_login_ttl_minutes);
-
-        let poll_interval_seconds = self
-            .repo
-            .create_tv_login_session(&code, &device_nonce, device_name, expires_at)
-            .await?;
-
-        Ok(TvLoginChallenge {
-            code,
-            device_nonce,
-            poll_interval_seconds,
-            expires_at,
-        })
-    }
-
-    pub async fn poll_tv_login(
-        &self,
-        code: &str,
-        device_nonce: &str,
-    ) -> Result<TvLoginStatus, DomainError> {
-        let code = code.trim().to_ascii_uppercase();
-        let nonce = device_nonce.trim();
-        if code.is_empty() || nonce.is_empty() {
-            return Err(DomainError::Validation(
-                "code and device_nonce are required".into(),
-            ));
-        }
-        self.repo.poll_tv_login_session(&code, nonce).await
-    }
-
-    pub async fn approve_tv_login(&self, user_id: Uuid, code: &str) -> Result<(), DomainError> {
-        let normalized = code.trim().to_ascii_uppercase();
-        if normalized.is_empty() {
-            return Err(DomainError::Validation("code is required".into()));
-        }
-        self.repo
-            .approve_tv_login_session(&normalized, user_id)
-            .await
-    }
-
-    pub async fn exchange_tv_login(
-        &self,
-        code: &str,
-        device_nonce: &str,
-        device: DeviceMetadata,
-        user_agent: Option<String>,
-    ) -> Result<AuthTokens, DomainError> {
-        let normalized = code.trim().to_ascii_uppercase();
-        let nonce = device_nonce.trim();
-        if normalized.is_empty() || nonce.is_empty() {
-            return Err(DomainError::Validation(
-                "code and device_nonce are required".into(),
-            ));
-        }
-
-        let user = self
-            .repo
-            .consume_tv_login_session(&normalized, nonce)
-            .await?;
-        self.issue_session(&user, device, user_agent).await
-    }
-
     async fn issue_session(
         &self,
         user: &User,
@@ -286,17 +201,10 @@ mod tests {
     use super::*;
     use crate::ports::{GeneratedTokenPair, RotatedSession};
 
-    struct TestTvSession {
-        nonce: String,
-        status: String,
-        approved_user_id: Option<Uuid>,
-    }
-
     #[derive(Default)]
     struct InMemoryAuthRepo {
         users_by_id: Mutex<HashMap<Uuid, User>>,
         sessions: Mutex<HashMap<String, (Uuid, Uuid, bool)>>, // hash -> (user_id, family_id, revoked)
-        tv_sessions: Mutex<HashMap<String, TestTvSession>>,
     }
 
     #[async_trait]
@@ -393,80 +301,6 @@ mod tests {
         ) -> Result<Vec<ActiveSession>, DomainError> {
             Ok(vec![])
         }
-
-        async fn create_tv_login_session(
-            &self,
-            code: &str,
-            device_nonce: &str,
-            _device_name: Option<&str>,
-            _expires_at: DateTime<Utc>,
-        ) -> Result<i32, DomainError> {
-            let mut map = self.tv_sessions.lock().unwrap();
-            map.insert(
-                code.to_string(),
-                TestTvSession {
-                    nonce: device_nonce.into(),
-                    status: "pending".into(),
-                    approved_user_id: None,
-                },
-            );
-            Ok(3)
-        }
-
-        async fn poll_tv_login_session(
-            &self,
-            code: &str,
-            device_nonce: &str,
-        ) -> Result<TvLoginStatus, DomainError> {
-            let map = self.tv_sessions.lock().unwrap();
-            let Some(session) = map.get(code) else {
-                return Err(DomainError::NotFound("not found".into()));
-            };
-            if session.nonce != device_nonce {
-                return Err(DomainError::NotFound("not found".into()));
-            }
-            Ok(TvLoginStatus {
-                status: session.status.clone(),
-                expires_at: Utc::now() + Duration::minutes(2),
-                poll_interval_seconds: 3,
-            })
-        }
-
-        async fn approve_tv_login_session(
-            &self,
-            code: &str,
-            user_id: Uuid,
-        ) -> Result<(), DomainError> {
-            let mut map = self.tv_sessions.lock().unwrap();
-            let Some(session) = map.get_mut(code) else {
-                return Err(DomainError::Validation("invalid code".into()));
-            };
-            session.status = "approved".into();
-            session.approved_user_id = Some(user_id);
-            Ok(())
-        }
-
-        async fn consume_tv_login_session(
-            &self,
-            code: &str,
-            device_nonce: &str,
-        ) -> Result<User, DomainError> {
-            let uid = {
-                let mut map = self.tv_sessions.lock().unwrap();
-                let Some(session) = map.get_mut(code) else {
-                    return Err(DomainError::Validation("invalid code".into()));
-                };
-                if session.nonce != device_nonce || session.status != "approved" {
-                    return Err(DomainError::Validation("not approved".into()));
-                }
-                let uid = session.approved_user_id.unwrap();
-                session.status = "exchanged".into();
-                uid
-            };
-            self.find_user_by_id(uid)
-                .await?
-                .ok_or_else(|| DomainError::Unauthorized("user not found".into()))
-        }
     }
 
     struct FakeHasher;
@@ -525,12 +359,8 @@ mod tests {
             format!("hash:{raw}")
         }
 
-        fn generate_tv_login_code(&self) -> String {
-            "ABCD-EFGH".into()
-        }
-
-        fn generate_device_nonce(&self) -> String {
-            "nonce-123".into()
+        fn generate_party_code(&self) -> String {
+            unimplemented!()
         }
     }
 
@@ -542,7 +372,6 @@ mod tests {
             AuthPolicy {
                 signup_enabled,
                 refresh_token_ttl_days: 30,
-                tv_login_ttl_minutes: 2,
             },
         )
     }
@@ -584,6 +413,18 @@ mod tests {
             .await;
         assert!(matches!(bad_login, Err(DomainError::Unauthorized(_))));
 
+        let signed_in = svc
+            .login(LoginCommand {
+                email: "alice@example.com".into(),
+                password: "password123".into(),
+                device: DeviceMetadata::default(),
+                user_agent: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(signed_in.user.id, signed_up.user.id);
+        assert_ne!(signed_in.refresh_token, signed_up.refresh_token);
+
         // Valid refresh rotates token
         let rotated = svc.refresh(&signed_up.refresh_token).await.unwrap();
         assert_ne!(rotated.refresh_token, signed_up.refresh_token);
@@ -607,80 +448,5 @@ mod tests {
             })
             .await;
         assert!(matches!(res, Err(DomainError::Forbidden(_))));
-    }
-
-    #[tokio::test]
-    async fn browser_pairing_requires_valid_credentials_and_a_pending_code() {
-        let svc = make_service(true);
-        let email = "browser@example.com";
-        svc.signup(SignupCommand {
-            email: email.into(),
-            password: "password123".into(),
-            device: DeviceMetadata::default(),
-            user_agent: None,
-        })
-        .await
-        .unwrap();
-        let challenge = svc.start_tv_login(None).await.unwrap();
-        assert!(matches!(
-            svc.approve_tv_login_with_password(email, "wrong-password".into(), &challenge.code)
-                .await,
-            Err(DomainError::Unauthorized(_))
-        ));
-        assert_eq!(
-            svc.poll_tv_login(&challenge.code, &challenge.device_nonce)
-                .await
-                .unwrap()
-                .status,
-            "pending"
-        );
-        svc.approve_tv_login_with_password(email, "password123".into(), &challenge.code)
-            .await
-            .unwrap();
-        assert_eq!(
-            svc.poll_tv_login(&challenge.code, &challenge.device_nonce)
-                .await
-                .unwrap()
-                .status,
-            "approved"
-        );
-    }
-
-    #[tokio::test]
-    async fn tv_login_end_to_end_use_case() {
-        let svc = make_service(true);
-        let user = svc
-            .signup(SignupCommand {
-                email: "tv@example.com".into(),
-                password: "password123".into(),
-                device: DeviceMetadata::default(),
-                user_agent: None,
-            })
-            .await
-            .unwrap();
-
-        let challenge = svc.start_tv_login(Some("Living Room TV")).await.unwrap();
-        assert_eq!(challenge.code, "ABCD-EFGH");
-
-        let pending = svc
-            .poll_tv_login(&challenge.code, &challenge.device_nonce)
-            .await
-            .unwrap();
-        assert_eq!(pending.status, "pending");
-
-        svc.approve_tv_login(user.user.id, "abcd-efgh")
-            .await
-            .unwrap();
-
-        let exchanged = svc
-            .exchange_tv_login(
-                &challenge.code,
-                &challenge.device_nonce,
-                DeviceMetadata::default(),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(exchanged.user.id, user.user.id);
     }
 }

@@ -190,9 +190,7 @@ impl PartyService {
         playback_json: Option<&str>,
     ) -> Result<PartySnapshot, DomainError> {
         let identity = identity.validate()?;
-        // Reuse the human-friendly alphabet from token service and strip the hyphen for a 6-char room code.
-        let raw_code = self.tokens.generate_tv_login_code().replace('-', "");
-        let code = raw_code.chars().take(6).collect::<String>();
+        let code = self.tokens.generate_party_code();
 
         self.repo
             .create_party(
@@ -543,11 +541,8 @@ mod tests {
         fn hash_opaque_token(&self, _: &str) -> String {
             unimplemented!()
         }
-        fn generate_tv_login_code(&self) -> String {
-            "WXYZ-9876".into()
-        }
-        fn generate_device_nonce(&self) -> String {
-            unimplemented!()
+        fn generate_party_code(&self) -> String {
+            "WXYZ98".into()
         }
     }
 

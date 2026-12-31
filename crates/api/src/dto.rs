@@ -1,7 +1,5 @@
 use chrono::{DateTime, Utc};
-use nuvio_domain::auth::{
-    ActiveSession, AuthTokens, DeviceMetadata, TvLoginChallenge, TvLoginStatus, UserProfileSummary,
-};
+use nuvio_domain::auth::{ActiveSession, AuthTokens, DeviceMetadata, UserProfileSummary};
 use nuvio_domain::discovery::DiscoveryInfo;
 use nuvio_domain::health::HealthStatus;
 use serde::{Deserialize, Serialize};
@@ -30,7 +28,6 @@ impl From<HealthStatus> for HealthResponseDto {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DiscoveryCapabilitiesDto {
     pub email_password_auth: bool,
-    pub tv_login: bool,
     pub signup_enabled: bool,
     pub watch_party: bool,
     pub voice_chat: bool,
@@ -56,7 +53,6 @@ impl From<DiscoveryInfo> for DiscoveryDocumentDto {
             backend_url: d.backend_url,
             capabilities: DiscoveryCapabilitiesDto {
                 email_password_auth: d.capabilities.email_password_auth,
-                tv_login: d.capabilities.tv_login,
                 signup_enabled: d.capabilities.signup_enabled,
                 watch_party: d.capabilities.watch_party,
                 voice_chat: d.capabilities.voice_chat,
@@ -173,60 +169,6 @@ impl From<ActiveSession> for SessionInfoDto {
             created_at: s.created_at,
             last_active_at: s.last_active_at,
             expires_at: s.expires_at,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct StartTvLoginRequestDto {
-    pub device_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct StartTvLoginResponseDto {
-    pub code: String,
-    pub device_nonce: String,
-    pub poll_interval_seconds: i32,
-    pub expires_at: DateTime<Utc>,
-}
-
-impl From<TvLoginChallenge> for StartTvLoginResponseDto {
-    fn from(c: TvLoginChallenge) -> Self {
-        Self {
-            code: c.code,
-            device_nonce: c.device_nonce,
-            poll_interval_seconds: c.poll_interval_seconds,
-            expires_at: c.expires_at,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct ApproveTvLoginRequestDto {
-    pub code: String,
-}
-
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct ExchangeTvLoginRequestDto {
-    pub code: String,
-    pub device_nonce: String,
-    #[serde(default)]
-    pub device: Option<DeviceMetadataDto>,
-}
-
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct PollTvLoginResponseDto {
-    pub status: String,
-    pub expires_at: DateTime<Utc>,
-    pub poll_interval_seconds: i32,
-}
-
-impl From<TvLoginStatus> for PollTvLoginResponseDto {
-    fn from(s: TvLoginStatus) -> Self {
-        Self {
-            status: s.status,
-            expires_at: s.expires_at,
-            poll_interval_seconds: s.poll_interval_seconds,
         }
     }
 }
@@ -819,17 +761,6 @@ pub struct UpsertTrackerSettingsRequestDto {
     pub row_order: Vec<String>,
     #[serde(default = "default_true")]
     pub send_progress: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct TrackerTvLoginExchangeRequestDto {
-    pub code: String,
-    pub tracker: String,
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    pub expires_in: Option<i32>,
-    pub tracker_user_id: Option<String>,
-    pub username: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

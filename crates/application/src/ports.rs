@@ -4,9 +4,7 @@ pub use realtime::{PartyHub, Subscription, VoiceHub};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use nuvio_domain::auth::{
-    ActiveSession, AuthenticatedIdentity, NewRefreshSession, TvLoginStatus, User,
-};
+use nuvio_domain::auth::{ActiveSession, AuthenticatedIdentity, NewRefreshSession, User};
 use nuvio_domain::profile::ProfileWrite;
 use nuvio_domain::DomainError;
 use uuid::Uuid;
@@ -23,7 +21,7 @@ pub struct GeneratedTokenPair {
     pub token_hash: String,
 }
 
-/// Outbound persistence port for identity, sessions, and TV login flows.
+/// Outbound persistence port for identity and sessions.
 #[async_trait]
 pub trait AuthRepository: Send + Sync {
     async fn create_user_with_default_profile(
@@ -53,28 +51,6 @@ pub trait AuthRepository: Send + Sync {
     async fn revoke_refresh_token(&self, token_hash: &str) -> Result<(), DomainError>;
 
     async fn list_active_sessions(&self, user_id: Uuid) -> Result<Vec<ActiveSession>, DomainError>;
-
-    async fn create_tv_login_session(
-        &self,
-        code: &str,
-        device_nonce: &str,
-        device_name: Option<&str>,
-        expires_at: DateTime<Utc>,
-    ) -> Result<i32, DomainError>;
-
-    async fn poll_tv_login_session(
-        &self,
-        code: &str,
-        device_nonce: &str,
-    ) -> Result<TvLoginStatus, DomainError>;
-
-    async fn approve_tv_login_session(&self, code: &str, user_id: Uuid) -> Result<(), DomainError>;
-
-    async fn consume_tv_login_session(
-        &self,
-        code: &str,
-        device_nonce: &str,
-    ) -> Result<User, DomainError>;
 }
 
 /// Outbound port for password/PIN hashing (e.g. Argon2id on blocking threads).
@@ -91,8 +67,8 @@ pub trait TokenService: Send + Sync {
     fn verify_access_token(&self, token: &str) -> Result<AuthenticatedIdentity, DomainError>;
     fn generate_refresh_token(&self) -> GeneratedTokenPair;
     fn hash_opaque_token(&self, raw: &str) -> String;
-    fn generate_tv_login_code(&self) -> String;
-    fn generate_device_nonce(&self) -> String;
+    /// Generate a six-character watch party invitation code.
+    fn generate_party_code(&self) -> String;
 }
 
 /// Outbound port for checking backing datastore liveness.
@@ -303,7 +279,7 @@ pub struct SettingsBlob {
     pub revision: String,
 }
 
-/// Outbound persistence port for tracker tokens, tracker settings, tracker TV login,
+/// Outbound persistence port for tracker tokens, tracker settings,
 /// and opaque per-profile JSON settings documents (settings_blobs, home_catalog,
 /// collections, media_servers).
 #[async_trait]
@@ -344,31 +320,6 @@ pub trait TrackerAndSettingsRepository: Send + Sync {
         send_progress: bool,
     ) -> Result<(), DomainError>;
 
-    async fn find_tracker_tv_session(
-        &self,
-        code: &str,
-        tracker: nuvio_domain::tracker::TrackerKind,
-    ) -> Result<Option<nuvio_domain::tracker::TrackerTvLoginSession>, DomainError>;
-
-    async fn delete_expired_tracker_tv_session(
-        &self,
-        code: &str,
-        owner_user_id: Uuid,
-    ) -> Result<(), DomainError>;
-
-    #[allow(clippy::too_many_arguments)]
-    async fn mark_tracker_tv_session_ready(
-        &self,
-        code: &str,
-        tracker: nuvio_domain::tracker::TrackerKind,
-        owner_user_id: Uuid,
-        access_token: &str,
-        refresh_token: Option<&str>,
-        expires_in: Option<i32>,
-        tracker_user_id: Option<&str>,
-        username: Option<&str>,
-    ) -> Result<bool, DomainError>;
-
     async fn get_settings_blob(
         &self,
         user_id: Uuid,
@@ -390,9 +341,7 @@ pub trait TrackerAndSettingsRepository: Send + Sync {
 /// Outbound port for periodic background housekeeping.
 #[async_trait]
 pub trait MaintenanceRepository: Send + Sync {
-    async fn run_cleanup_cycle(
-        &self,
-    ) -> Result<nuvio_domain::tracker::MaintenanceReport, DomainError>;
+    async fn purge_refresh_sessions(&self) -> Result<u64, DomainError>;
 }
 
 /// An HTTP update identifies a device. A room socket is bound to a specific member.

@@ -20,26 +20,23 @@ use utoipa::{Modify, OpenApi};
 use utoipa_scalar::{Scalar, Servable};
 
 use crate::dto::{
-    AddonEntryDto, ApproveTvLoginRequestDto, AuthTokenResponseDto, AvatarCatalogEntryDto,
-    ClearPinRequestDto, DeviceMetadataDto, DiscoveryCapabilitiesDto, DiscoveryDocumentDto,
-    ExchangeTvLoginRequestDto, HealthResponseDto, LibraryDeltaDto, LibraryDeltaPageDto,
-    LibraryItemDto, LibrarySnapshotDto, LoginRequestDto, LogoutRequestDto, PartyChatHistoryDto,
-    PartyChatMessageDto, PartyChatSendResultDto, PartyCreateRequestDto, PartyDeviceRequestDto,
-    PartyHostOnlyRequestDto, PartyIdentityDto, PartyInfoDto, PartyJoinRequestDto,
-    PartyLinkProfileRequestDto, PartyMemberDto, PartyPreviewDto, PartyRemoveMemberRequestDto,
-    PartySendMessageRequestDto, PartySnapshotDto, PartyTransferHostRequestDto,
-    PartyUpdateRequestDto, PluginEntryDto, PollTvLoginResponseDto, ProfileDto,
+    AddonEntryDto, AuthTokenResponseDto, AvatarCatalogEntryDto, ClearPinRequestDto,
+    DeviceMetadataDto, DiscoveryCapabilitiesDto, DiscoveryDocumentDto, HealthResponseDto,
+    LibraryDeltaDto, LibraryDeltaPageDto, LibraryItemDto, LibrarySnapshotDto, LoginRequestDto,
+    LogoutRequestDto, PartyChatHistoryDto, PartyChatMessageDto, PartyChatSendResultDto,
+    PartyCreateRequestDto, PartyDeviceRequestDto, PartyHostOnlyRequestDto, PartyIdentityDto,
+    PartyInfoDto, PartyJoinRequestDto, PartyLinkProfileRequestDto, PartyMemberDto, PartyPreviewDto,
+    PartyRemoveMemberRequestDto, PartySendMessageRequestDto, PartySnapshotDto,
+    PartyTransferHostRequestDto, PartyUpdateRequestDto, PluginEntryDto, ProfileDto,
     ProfileSyncCursorDto, PushLibraryRequestDto, PushWatchProgressRequestDto,
     PushWatchedRequestDto, RefreshRequestDto, ReplaceAddonsRequestDto, ReplaceCountResponseDto,
     ReplacePluginsRequestDto, ResetPinWithPasswordRequestDto, SessionInfoDto, SetPinRequestDto,
-    SettingsBlobDto, SignupRequestDto, StartTvLoginRequestDto, StartTvLoginResponseDto,
-    SyncOverviewDto, SyncPushResponseDto, TrackerSettingsDto, TrackerTokenDto,
-    TrackerTvLoginExchangeRequestDto, UploadedAssetDto, UpsertProfileItemDto,
-    UpsertProfilesRequestDto, UpsertTrackerSettingsRequestDto, UpsertTrackerTokenRequestDto,
-    UserInfoDto, VerifyPinRequestDto, VerifyPinResponseDto, VoiceParticipantDto,
-    WatchProgressDeltaDto, WatchProgressDeltaPageDto, WatchProgressEntryDto,
-    WatchProgressSnapshotDto, WatchedDeltaDto, WatchedDeltaPageDto, WatchedItemDto,
-    WatchedSnapshotDto,
+    SettingsBlobDto, SignupRequestDto, SyncOverviewDto, SyncPushResponseDto, TrackerSettingsDto,
+    TrackerTokenDto, UploadedAssetDto, UpsertProfileItemDto, UpsertProfilesRequestDto,
+    UpsertTrackerSettingsRequestDto, UpsertTrackerTokenRequestDto, UserInfoDto,
+    VerifyPinRequestDto, VerifyPinResponseDto, VoiceParticipantDto, WatchProgressDeltaDto,
+    WatchProgressDeltaPageDto, WatchProgressEntryDto, WatchProgressSnapshotDto, WatchedDeltaDto,
+    WatchedDeltaPageDto, WatchedItemDto, WatchedSnapshotDto,
 };
 use crate::error::ErrorBody;
 use crate::state::AppState;
@@ -80,10 +77,6 @@ impl Modify for SecurityAddon {
         routes::auth::me,
         routes::auth::delete_account,
         routes::auth::list_sessions,
-        routes::auth::start_tv_login,
-        routes::auth::poll_tv_login,
-        routes::auth::approve_tv_login,
-        routes::auth::exchange_tv_login,
         routes::profiles::list_profiles,
         routes::profiles::upsert_profiles,
         routes::profiles::delete_profile,
@@ -117,7 +110,6 @@ impl Modify for SecurityAddon {
         routes::trackers::delete_tracker_token,
         routes::trackers::list_tracker_settings,
         routes::trackers::upsert_tracker_settings,
-        routes::trackers::exchange_tracker_tv_login,
         routes::trackers::get_settings_blob,
         routes::trackers::upsert_settings_blob,
         routes::party::enabled,
@@ -150,11 +142,6 @@ impl Modify for SecurityAddon {
         UserInfoDto,
         AuthTokenResponseDto,
         SessionInfoDto,
-        StartTvLoginRequestDto,
-        StartTvLoginResponseDto,
-        ApproveTvLoginRequestDto,
-        ExchangeTvLoginRequestDto,
-        PollTvLoginResponseDto,
         ProfileDto,
         UpsertProfileItemDto,
         UpsertProfilesRequestDto,
@@ -189,7 +176,6 @@ impl Modify for SecurityAddon {
         UpsertTrackerTokenRequestDto,
         TrackerSettingsDto,
         UpsertTrackerSettingsRequestDto,
-        TrackerTvLoginExchangeRequestDto,
         SettingsBlobDto,
         PartyIdentityDto,
         PartyCreateRequestDto,
@@ -236,10 +222,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(routes::health::health_check))
         .route("/v1/health", get(routes::health::health_check))
         // Auth & Sessions
-        .route(
-            "/tv-login",
-            get(routes::pairing::show).post(routes::pairing::approve),
-        )
         .route("/v1/auth/signup", post(routes::auth::signup))
         .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/auth/refresh", post(routes::auth::refresh))
@@ -247,19 +229,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/me", get(routes::auth::me))
         .route("/v1/auth/me", delete(routes::auth::delete_account))
         .route("/v1/auth/sessions", get(routes::auth::list_sessions))
-        .route(
-            "/v1/auth/tv-login/start",
-            post(routes::auth::start_tv_login),
-        )
-        .route("/v1/auth/tv-login/poll", get(routes::auth::poll_tv_login))
-        .route(
-            "/v1/auth/tv-login/approve",
-            post(routes::auth::approve_tv_login),
-        )
-        .route(
-            "/v1/auth/tv-login/exchange",
-            post(routes::auth::exchange_tv_login),
-        )
         // Profiles & PINs
         .route("/v1/profiles", get(routes::profiles::list_profiles))
         .route("/v1/profiles", put(routes::profiles::upsert_profiles))
@@ -350,7 +319,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/sync/profiles/{profile_index}/settings/{platform}",
             get(routes::trackers::get_settings_blob).put(routes::trackers::upsert_settings_blob),
         )
-        // Trackers & Tracker TV Login
+        // Trackers
         .route(
             "/v1/trackers/profiles/{profile_index}/tokens",
             get(routes::trackers::list_tracker_tokens),
@@ -367,10 +336,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/trackers/profiles/{profile_index}/{tracker}/settings",
             put(routes::trackers::upsert_tracker_settings),
-        )
-        .route(
-            "/v1/trackers/tv-login/exchange",
-            post(routes::trackers::exchange_tracker_tv_login),
         )
         // Watch Party (REST + native Tokio WebSocket hub)
         .route("/v1/party/enabled", get(routes::party::enabled))

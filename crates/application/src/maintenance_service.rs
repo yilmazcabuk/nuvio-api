@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use nuvio_domain::tracker::MaintenanceReport;
 use nuvio_domain::DomainError;
 
 use crate::ports::MaintenanceRepository;
@@ -15,7 +14,7 @@ impl MaintenanceService {
         Self { repo }
     }
 
-    pub async fn run_once(&self) -> Result<MaintenanceReport, DomainError> {
-        self.repo.run_cleanup_cycle().await
+    pub async fn run_once(&self) -> Result<u64, DomainError> {
+        self.repo.purge_refresh_sessions().await
     }
 }

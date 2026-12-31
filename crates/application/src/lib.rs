@@ -18,5 +18,5 @@ pub use party_service::PartyService;
 pub use profile_service::{ProfileService, UpsertProfileCommand};
 pub use storage_service::{StorageService, UploadedAsset};
 pub use sync_service::SyncService;
-pub use tracker_service::{TrackerService, TrackerTvExchangeCommand};
+pub use tracker_service::TrackerService;
 pub use voice_service::VoiceService;

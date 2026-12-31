@@ -136,21 +136,6 @@ pub struct AuthenticatedIdentity {
     pub email: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct TvLoginChallenge {
-    pub code: String,
-    pub device_nonce: String,
-    pub poll_interval_seconds: i32,
-    pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TvLoginStatus {
-    pub status: String,
-    pub expires_at: DateTime<Utc>,
-    pub poll_interval_seconds: i32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

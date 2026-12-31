@@ -60,22 +60,6 @@ pub struct TrackerSettings {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
-pub struct TrackerTvLoginSession {
-    pub code: String,
-    pub tracker: TrackerKind,
-    pub owner_user_id: uuid::Uuid,
-    pub status: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct MaintenanceReport {
-    pub expired_tv_sessions: u64,
-    pub purged_refresh_sessions: u64,
-    pub purged_code_attempts: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

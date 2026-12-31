@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use nuvio_application::ports::{AuthRepository, HealthChecker, RotatedSession};
-use nuvio_domain::auth::{ActiveSession, NewRefreshSession, TvLoginStatus, User};
+use nuvio_application::ports::{
+    AuthRepository, HealthChecker, MaintenanceRepository, RotatedSession,
+};
+use nuvio_domain::auth::{ActiveSession, NewRefreshSession, User};
 use nuvio_domain::DomainError;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
@@ -317,132 +319,40 @@ impl AuthRepository for PgAuthRepository {
             })
             .collect())
     }
+}
 
-    async fn create_tv_login_session(
-        &self,
-        code: &str,
-        device_nonce: &str,
-        device_name: Option<&str>,
-        expires_at: DateTime<Utc>,
-    ) -> Result<i32, DomainError> {
-        sqlx::query_scalar::<_, i32>(
-            r#"
-            INSERT INTO tv_login_sessions (code, device_nonce, device_name, expires_at)
-            VALUES ($1, $2, $3, $4)
-            RETURNING poll_interval_seconds
-            "#,
+#[async_trait]
+impl MaintenanceRepository for PgAuthRepository {
+    async fn purge_refresh_sessions(&self) -> Result<u64, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+        // Transaction-scoped advisory lock prevents overlapping cleanups across replicas.
+        let acquired = sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtext('nuvio_maintenance_cleanup'))",
         )
-        .bind(code)
-        .bind(device_nonce)
-        .bind(device_name)
-        .bind(expires_at)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_db_err)
-    }
-
-    async fn poll_tv_login_session(
-        &self,
-        code: &str,
-        device_nonce: &str,
-    ) -> Result<TvLoginStatus, DomainError> {
-        #[derive(FromRow)]
-        struct Row {
-            status: String,
-            expires_at: DateTime<Utc>,
-            poll_interval_seconds: i32,
-        }
-
-        let row = sqlx::query_as::<_, Row>(
-            r#"
-            UPDATE tv_login_sessions
-            SET poll_count = poll_count + 1,
-                status = CASE
-                    WHEN status IN ('pending', 'approved') AND expires_at <= NOW() THEN 'expired'
-                    ELSE status
-                END
-            WHERE code = $1 AND device_nonce = $2
-            RETURNING status, expires_at, poll_interval_seconds
-            "#,
-        )
-        .bind(code)
-        .bind(device_nonce)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_db_err)?
-        .ok_or_else(|| DomainError::NotFound("tv login session not found".into()))?;
-
-        Ok(TvLoginStatus {
-            status: row.status,
-            expires_at: row.expires_at,
-            poll_interval_seconds: row.poll_interval_seconds,
-        })
-    }
-
-    async fn approve_tv_login_session(&self, code: &str, user_id: Uuid) -> Result<(), DomainError> {
-        let result = sqlx::query(
-            r#"
-            UPDATE tv_login_sessions
-            SET status = 'approved',
-                approved_user_id = $2,
-                approved_at = NOW()
-            WHERE code = $1
-              AND status = 'pending'
-              AND expires_at > NOW()
-            "#,
-        )
-        .bind(code)
-        .bind(user_id)
-        .execute(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_db_err)?;
 
-        if result.rows_affected() == 0 {
-            return Err(DomainError::Validation(
-                "invalid or expired tv login code".into(),
-            ));
+        if !acquired {
+            tx.commit().await.map_err(map_db_err)?;
+            return Ok(0);
         }
-        Ok(())
-    }
 
-    async fn consume_tv_login_session(
-        &self,
-        code: &str,
-        device_nonce: &str,
-    ) -> Result<User, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
-
-        let approved_user_id = sqlx::query_scalar::<_, Option<Uuid>>(
+        let refresh_res = sqlx::query(
             r#"
-            UPDATE tv_login_sessions
-            SET status = 'exchanged',
-                exchanged_at = NOW()
-            WHERE code = $1
-              AND device_nonce = $2
-              AND status = 'approved'
-              AND expires_at > NOW()
-            RETURNING approved_user_id
+            DELETE FROM refresh_sessions
+            WHERE expires_at < NOW() - INTERVAL '7 days'
+               OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '7 days')
             "#,
         )
-        .bind(code)
-        .bind(device_nonce)
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await
-        .map_err(map_db_err)?
-        .flatten()
-        .ok_or_else(|| DomainError::Validation("tv login not approved or expired".into()))?;
-
-        let user = sqlx::query_as::<_, UserRow>(
-            "SELECT id, email, password_hash, is_active, created_at FROM users WHERE id = $1",
-        )
-        .bind(approved_user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_db_err)?
-        .ok_or_else(|| DomainError::Unauthorized("approved user not found".into()))?;
+        .map_err(map_db_err)?;
 
         tx.commit().await.map_err(map_db_err)?;
-        Ok(user.into())
+
+        Ok(refresh_res.rows_affected())
     }
 }
 

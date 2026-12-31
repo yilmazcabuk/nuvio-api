@@ -348,7 +348,7 @@ mod tests {
 
     use async_trait::async_trait;
     use chrono::DateTime;
-    use nuvio_domain::auth::{ActiveSession, NewRefreshSession, TvLoginStatus, User};
+    use nuvio_domain::auth::{ActiveSession, NewRefreshSession, User};
     use nuvio_domain::profile::Profile;
 
     use super::*;
@@ -580,28 +580,6 @@ mod tests {
         }
         async fn list_active_sessions(&self, _: Uuid) -> Result<Vec<ActiveSession>, DomainError> {
             Ok(vec![])
-        }
-        async fn create_tv_login_session(
-            &self,
-            _: &str,
-            _: &str,
-            _: Option<&str>,
-            _: DateTime<Utc>,
-        ) -> Result<i32, DomainError> {
-            unimplemented!()
-        }
-        async fn poll_tv_login_session(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<TvLoginStatus, DomainError> {
-            unimplemented!()
-        }
-        async fn approve_tv_login_session(&self, _: &str, _: Uuid) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-        async fn consume_tv_login_session(&self, _: &str, _: &str) -> Result<User, DomainError> {
-            unimplemented!()
         }
     }
 
